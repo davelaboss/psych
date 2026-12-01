@@ -47,12 +47,18 @@ const activeOrderSql = `c.order_snapshot->>'status' IN (
   'PAID_IN_FULL','READY_TO_SCHEDULE','PICKUP_SCHEDULED')
   AND COALESCE(c.order_snapshot->>'reservationState','') <> 'EXPIRED'
   AND (c.committed_at IS NOT NULL OR c.expires_at IS NULL OR c.expires_at>clock_timestamp())`;
-const appointmentSelect = `SELECT a.*,c.order_snapshot,EXISTS(SELECT 1 FROM pickup_blackouts b
+const appointmentSelect = `SELECT a.*,c.order_snapshot,c.committed_at,c.expires_at,EXISTS(SELECT 1 FROM pickup_blackouts b
   WHERE b.pickup_date=split_part(a.slot_key,'|',1)::date
     AND b.start_time<split_part(split_part(a.slot_key,'|',2),'-',2)::time
     AND b.end_time>split_part(split_part(a.slot_key,'|',2),'-',1)::time) AS needs_reschedule
   FROM pickup_appointments a JOIN checkout_attempts c ON c.order_id=a.order_id
   WHERE a.status='SCHEDULED' AND ${activeOrderSql}`;
+
+export async function readScheduledPickupRows(client, start, end) {
+  const { rows } = await client.query(`${appointmentSelect} AND split_part(a.slot_key,'|',1)>=$1
+    AND split_part(a.slot_key,'|',1)<$2 ORDER BY a.slot_key,a.order_id,a.timing_key`, [start, end]);
+  return rows;
+}
 
 export async function readPickupCalendar(month, client = database().pool) {
   if (!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month)) throw fail('Mes inválido.');
@@ -60,10 +66,9 @@ export async function readPickupCalendar(month, client = database().pool) {
   const next = new Date(`${start}T12:00:00Z`); next.setUTCMonth(next.getUTCMonth() + 1);
   const end = next.toISOString().slice(0, 10);
   // One snapshot: counts, warnings and reasons correspond to the same committed state.
-  return inventoryRead(client, async tx => {
+  return withPickupReadSnapshot(client, async tx => {
     const blocks = (await tx.query(`${blockSelect} WHERE pickup_date>=$1::date AND pickup_date<$2::date ORDER BY pickup_date,start_time,id`, [start, end])).rows.map(blockJson);
-    const appointments = (await tx.query(`${appointmentSelect} AND split_part(a.slot_key,'|',1)>=$1
-      AND split_part(a.slot_key,'|',1)<$2 ORDER BY a.slot_key,a.order_id,a.timing_key`, [start, end])).rows.map(calendarAppointment);
+    const appointments = (await readScheduledPickupRows(tx, start, end)).map(calendarAppointment);
     const days = [];
     for (let day = start; day < end;) {
       days.push({ date: day, ranges: pickupBaseRanges(day) });
@@ -73,7 +78,7 @@ export async function readPickupCalendar(month, client = database().pool) {
   });
 }
 // A pool must use a single client for a consistent read transaction; tests can pass a client.
-async function inventoryRead(pool, operation) {
+export async function withPickupReadSnapshot(pool, operation) {
   if (!pool.connect) return operation(pool);
   const client = await pool.connect();
   try {
