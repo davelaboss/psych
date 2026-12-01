@@ -33,3 +33,5 @@
 /admin                  /index.html                            200
 /api/cart/reservation   /.netlify/functions/cart-reservation    200
 /api/admin/session      /.netlify/functions/admin-session       200
+/retiros                /.netlify/functions/retiros-page         200
+/api/retiros            /.netlify/functions/retiros-calendar     200
