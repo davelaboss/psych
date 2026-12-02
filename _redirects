@@ -35,3 +35,6 @@
 /api/admin/session      /.netlify/functions/admin-session       200
 /retiros                /.netlify/functions/retiros-page         200
 /api/retiros            /.netlify/functions/retiros-calendar     200
+
+/                       /venta-finalizada.html                 200!
+/index.html             /venta-finalizada.html                 200!
