@@ -1,6 +1,6 @@
 import { database, inventoryTransaction, snapshotWithReservation } from './inventory-database.mjs';
 import { PICKUP_RULES } from './commerce.mjs';
-import { deriveOrderFulfillmentParts } from './order-fulfillments.mjs';
+import { deriveOrderFulfillmentParts, orderSchedulingEligible } from './order-fulfillments.mjs';
 import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import { pickupWritesPaused, requirePickupWrites } from './pickup-write-control.mjs';
 import { queueOrderNotifications } from './seller-notifications.mjs';
@@ -203,6 +203,8 @@ export async function changeCoordinatedPickup({ orderId, id, slotKey, selections
     let ownerException = false;
     if (slotKey !== null) {
       const replaced = [...current, ...moveFrom.filter(entry => !entry.remaining.length).map(entry => entry.row)];
+      // An uncommitted hold can expire while a booking waits for the date lock.
+      customerEligible &&= [...requested.keys()].every(id => orderSchedulingEligible(orders.get(id)));
       const regularWindow = normalPickupSlotKeys(items).includes(slotKey);
       const occupied = (await client.query(`SELECT DISTINCT ${pickupVisitSql('a')} AS visit,a.order_id,a.timing_key
         FROM pickup_appointments a JOIN checkout_attempts c USING (order_id)

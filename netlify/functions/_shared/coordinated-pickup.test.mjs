@@ -215,6 +215,30 @@ test('customer coordination honors mixed availability, payment, pause and owner-
   finally { await db.query('UPDATE pickup_write_control SET paused=false WHERE singleton'); }
 });
 
+test('a mixed-order hold expiring during the date lock is rejected for the customer and labeled for the owner', async t => {
+  const order = await seed([item('free-now'), item('free-later', '2026-12-09')], { paid: false });
+  const expiry = Date.parse('2026-12-04T04:05:00Z');
+  await db.query('UPDATE checkout_attempts SET expires_at=$2 WHERE order_id=$1', [order.id, new Date(expiry)]);
+  for (const line of order.items) {
+    await db.query(`INSERT INTO item_payment_decisions
+      (id,order_id,kind,product_id,scheduling_required_pyg,collection_required_pyg,actor,note)
+      VALUES($1,$2,'REQUIREMENT',$3,0,100,'ADMIN','Isolated agreement')`, [randomUUID(), order.id, line.productId]);
+  }
+  assert.ok((await customerCoordinatedPickup(order.id, db)).option);
+  const lockWait = operation => transaction(client => operation({ async query(sql, params) {
+    const result = await client.query(sql, params);
+    if (sql.includes('SELECT slot_key FROM pickup_windows') && params[0] === slot.slice(0, 10)) {
+      t.mock.timers.setTime(expiry);
+    }
+    return result;
+  } }));
+  const request = { actor: 'CUSTOMER', id: randomUUID(), orderId: order.id, slotKey: slot, revisions: { [order.id]: {} } };
+  await assert.rejects(save(request, { transaction: lockWait }), /no está disponible/);
+  assert.deepEqual(await scheduledRows([order.id]), []);
+  t.mock.timers.setTime(expiry - 1);
+  assert.equal((await save(await ownerRequest(order, [order]), { transaction: lockWait })).ownerException, true);
+});
+
 test('coordinated visits consume one place; full and blocked times are available only to the owner', async () => {
   const group = randomUUID();
   const first = await seed([item('s1')], { group });
