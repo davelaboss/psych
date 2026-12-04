@@ -5,7 +5,7 @@ import { deriveOrderFulfillmentParts, orderFulfillmentPart, SCHEDULABLE_ORDER_ST
 import { queueOrderNotifications } from './seller-notifications.mjs';
 import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import {isOwnerRetainedOrder} from './owner-retention-core.mjs';
-import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime, pickupVisitSql, readDeliveredPickupItems } from './pickup-appointment.mjs';
+import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime, readDeliveredPickupItems } from './pickup-appointment.mjs';
 import { normalizeProductId } from './fulfillment-batches-core.mjs';
 import { pickupBaseRanges } from './pickup-calendar.mjs';
 
@@ -17,7 +17,7 @@ const timeLocal = (now = new Date()) => new Intl.DateTimeFormat('en-GB', { timeZ
 const dateAt = value => new Date(`${value}T12:00:00Z`);
 const addDay = value => new Date(dateAt(value).getTime() + 86400000).toISOString().slice(0, 10);
 
-// Ignore cancelled/completed orders and expired holds in capacity and agendas.
+// Ignore cancelled/completed orders and expired holds in agendas.
 // Expiration remains passive: no reservation, payment or inventory writes here.
 export const activeOrderSql = alias => `${alias}.order_snapshot->>'status' IN (${SCHEDULABLE_ORDER_STATUSES.map(status => `'${status}'`).join(',')})
   AND COALESCE(${alias}.order_snapshot->>'reservationState','') <> 'EXPIRED'
@@ -72,30 +72,19 @@ export async function pickupAvailability(order, timingKey, appointment = null, d
   const items = part?.items.filter(item => part.schedulableItemIds.includes(item.productId) &&
     !delivered.has(normalizeProductId(item.productId))) || [];
   const keys = normalPickupSlotKeys(items);
-  return availablePickupSlots(keys, order.id, [timingKey], appointment);
+  return availablePickupSlots(keys, appointment);
 }
 
-export async function availablePickupSlots(keys, orderId, excludedTimingKeys, appointment = null) {
+export async function availablePickupSlots(keys, appointment = null) {
   if (!keys.length) return [];
-  // Half-day appointments occupy every hourly slot they overlap. Excluding this
-  // timing part also lets its buyer replace a legacy window when it is full.
-  const { rows } = await database().pool.query(`SELECT candidate.slot_key, count(DISTINCT ${pickupVisitSql('a')}) FILTER (WHERE a.order_id IS NOT NULL)::int AS occupied,
-    EXISTS(SELECT 1 FROM pickup_blackouts b
+  const { rows } = await database().pool.query(`SELECT candidate.slot_key
+    FROM unnest($1::text[]) AS candidate(slot_key)
+    WHERE EXISTS (SELECT 1 FROM pickup_blackouts b
       WHERE b.pickup_date=split_part(candidate.slot_key,'|',1)::date
         AND b.start_time<split_part(split_part(candidate.slot_key,'|',2),'-',2)::time
-        AND b.end_time>split_part(split_part(candidate.slot_key,'|',2),'-',1)::time) AS blocked
-    FROM unnest($1::text[]) AS candidate(slot_key)
-    LEFT JOIN pickup_appointments a ON a.status='SCHEDULED'
-      AND (a.timing_key LIKE 'COORDINATED:%' AND a.changed_by='ADMIN' OR
-        EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=a.order_id AND ${activeOrderSql('c')}))
-      AND split_part(a.slot_key,'|',1)=split_part(candidate.slot_key,'|',1)
-      AND split_part(split_part(a.slot_key,'|',2),'-',1)<split_part(split_part(candidate.slot_key,'|',2),'-',2)
-      AND split_part(split_part(a.slot_key,'|',2),'-',2)>split_part(split_part(candidate.slot_key,'|',2),'-',1)
-      AND NOT (a.order_id=$2 AND a.timing_key=ANY($3::text[]))
-    GROUP BY candidate.slot_key`, [keys, orderId, excludedTimingKeys]);
-  const counts = new Map(rows.map(row => [row.slot_key, Number(row.occupied)]));
-  const blocked = new Set(rows.filter(row => row.blocked).map(row => row.slot_key));
-  return keys.filter(key => !blocked.has(key)).map(key => ({ key, remaining: Math.max(0, PICKUP_RULES.defaultCapacityPerWindow - (counts.get(key) || 0)),
+        AND b.end_time>split_part(split_part(candidate.slot_key,'|',2),'-',1)::time)`, [keys]);
+  const blocked = new Set(rows.map(row => row.slot_key));
+  return keys.filter(key => !blocked.has(key)).map(key => ({ key,
     selected: appointment?.status === 'SCHEDULED' && appointment.slotKey === key }));
 }
 
@@ -130,7 +119,7 @@ export async function pickupFulfillments(order) {
       schedulableItemIds,
       schedulingEligible: schedulableItemIds.length > 0,
       writesPaused,
-      slots: writesPaused ? [] : await availablePickupSlots(normalPickupSlotKeys(schedulableItemIds), order.id, [part.timingKey], appointment),
+      slots: writesPaused ? [] : await availablePickupSlots(normalPickupSlotKeys(schedulableItemIds), appointment),
     };
   }));
 }
@@ -180,8 +169,7 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
       throw conflict('El horario de retiro no está disponible para esta parte del pedido.');
     }
     if (slotKey == null && !oldKey) return existing ? appointmentJson(existing) : null;
-    // Every mutation on a date shares one row lock, even when the slot keys
-    // differ or a legacy half-day range overlaps several new hourly ranges.
+    // Every mutation on a date shares one row lock with blackout changes.
     // Sort source/destination dates to keep moves between dates deadlock-safe.
     const days = [...new Set([oldKey, slotKey].filter(Boolean).map(key => key.split('|')[0]))].sort();
     for (const day of days) {
@@ -200,14 +188,6 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
           AND end_time>split_part(split_part($1,'|',2),'-',1)::time LIMIT 1`, [slotKey])).rows.length;
       if (blocked) throw conflict('Este horario está bloqueado. Elegí otro.');
       await client.query('INSERT INTO pickup_windows(slot_key) VALUES($1) ON CONFLICT DO NOTHING', [slotKey]);
-      const occupied = Number((await client.query(`SELECT count(DISTINCT ${pickupVisitSql('pickup_appointments')})::int AS count FROM pickup_appointments
-        WHERE status='SCHEDULED' AND split_part(slot_key,'|',1)=split_part($1,'|',1)
-          AND (timing_key LIKE 'COORDINATED:%' AND changed_by='ADMIN' OR
-            EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=pickup_appointments.order_id AND ${activeOrderSql('c')}))
-          AND split_part(split_part(slot_key,'|',2),'-',1)<split_part(split_part($1,'|',2),'-',2)
-          AND split_part(split_part(slot_key,'|',2),'-',2)>split_part(split_part($1,'|',2),'-',1)
-          AND NOT (order_id=$2 AND timing_key=$3)`, [slotKey, orderId, normalizedTimingKey])).rows[0].count);
-      if (occupied >= PICKUP_RULES.defaultCapacityPerWindow) throw conflict('Este horario ya está completo. Elegí otro.');
     }
     const row = (await client.query(`INSERT INTO pickup_appointments(order_id,timing_key,slot_key,status,changed_by,item_ids)
       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(order_id,timing_key) DO UPDATE SET slot_key=EXCLUDED.slot_key,

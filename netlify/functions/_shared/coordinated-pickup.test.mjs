@@ -206,7 +206,7 @@ test('customer coordination honors mixed availability, payment, pause and owner-
   const initial = await save(clientRequest);
   assert.equal(initial.ownerException, false);
   const option = (await customerCoordinatedPickup(first.id, db)).option;
-  assert.ok(option.slots.filter(candidate => candidate.remaining).every(candidate => candidate.key >= '2026-12-06'));
+  assert.ok(option.slots.every(candidate => candidate.key >= '2026-12-06'));
   await save({ ...clientRequest, slotKey: '2026-12-10|10:00-11:00', revisions: { [first.id]: option.revisions } });
   const owner = await ownerRequest(first, [first], { id: clientRequest.id, slotKey: '2026-12-04|07:30-08:30' });
   await save(owner);
@@ -246,26 +246,52 @@ test('a mixed-order hold expiring during the date lock is rejected for the custo
   assert.equal((await save(await ownerRequest(order, [order]), { transaction: lockWait })).ownerException, true);
 });
 
-test('coordinated visits consume one place; full and blocked times are available only to the owner', async () => {
+test('one verified buyer has a single visit for 15 orders alongside six other appointments in the same hour', async () => {
   const group = randomUUID();
-  const first = await seed([item('s1')], { group });
-  const second = await seed([item('s2')], { group });
+  const linked = [];
+  for (let i = 0; i < 15; i++) linked.push(await seed([item(`linked-${i}`)], { group }));
+  const [first] = linked;
+  const ids = linked.map(order => order.id);
   const other = await seed([item('normal'), item('deferred', '2026-12-09')]);
   const when = '2026-12-11|12:00-13:00';
-  assert.equal((await save(await ownerRequest(first, [first, second], { slotKey: when }))).ownerException, false);
-  const availability = async () => (await pickupAvailability(other, 'IMMEDIATE')).find(candidate => candidate.key === when)?.remaining;
-  assert.equal(await availability(), 3);
-  for (let i = 0; i < 3; i++) {
-    const order = await seed([item(`capacity${i}`)]);
+  for (let i = 0; i < 5; i++) {
+    const order = await seed([item(`same-hour-${i}`)]);
     await changePickup({ orderId: order.id, timingKey: 'IMMEDIATE', slotKey: when, actor: 'CUSTOMER' });
   }
-  assert.equal(await availability(), 0);
-  await assert.rejects(save({ actor: 'CUSTOMER', id: randomUUID(), orderId: other.id, slotKey: when, revisions: { [other.id]: {} } }), /no está disponible/);
-  assert.equal((await save(await ownerRequest(other, [other], { slotKey: when }))).ownerException, true);
+  const snapshots = async () => (await db.query(`SELECT order_id,order_snapshot FROM checkout_attempts
+    WHERE order_id=ANY($1::text[]) ORDER BY order_id`, [ids])).rows;
+  const before = await snapshots();
+  const request = await ownerRequest(first, linked, { slotKey: when });
+  assert.equal(Object.keys(request.revisions).length, 15);
+  const visit = await save(request);
+  assert.equal(visit.ownerException, false);
+  const rows = await scheduledRows(ids);
+  assert.equal(rows.length, 15);
+  assert.ok(rows.every(row => row.timing_key === visit.timingKey && row.slot_key === when && row.revision === 1));
+  assert.deepEqual(new Map(rows.map(row => [row.order_id, row.item_ids])),
+    new Map(linked.map(order => [order.id, order.items.map(line => line.productId)])));
+  assert.deepEqual(await snapshots(), before);
+  assert.ok((await pickupAvailability(other, 'IMMEDIATE')).some(candidate => candidate.key === when));
+  const { option } = await customerCoordinatedPickup(other.id);
+  assert.ok(option.slots.some(candidate => candidate.key === when));
+  assert.equal((await save({ actor: 'CUSTOMER', id: randomUUID(), orderId: other.id, slotKey: when,
+    revisions: { [other.id]: {} } })).ownerException, false);
+  const calendar = await readPickupCalendar('2026-12', db);
+  const hour = calendar.appointments.filter(appointment => appointment.slotKey === when);
+  assert.equal(new Set(hour.map(appointment => appointment.coordinationKey || appointment.orderId)).size, 7);
+  assert.equal(hour.filter(appointment => appointment.coordinationKey === visit.timingKey).length, 15);
+});
+
+test('a blackout still requires an OWNER override', async () => {
   await db.query(`INSERT INTO pickup_blackouts(id,pickup_date,start_time,end_time,reason)
     VALUES($1,'2026-12-07','08:00','10:00','Synthetic')`, [randomUUID()]);
-  const blocked = await seed([item('blocked')]);
-  assert.equal((await save(await ownerRequest(blocked, [blocked], { slotKey: '2026-12-07|08:00-09:00' }))).ownerException, true);
+  const blocked = await seed([item('blocked'), item('blocked-deferred', '2026-12-09')]);
+  const slotKey = '2026-12-07|08:00-09:00';
+  const { option } = await customerCoordinatedPickup(blocked.id);
+  assert.ok(!option.slots.some(candidate => candidate.key === slotKey));
+  await assert.rejects(save({ actor: 'CUSTOMER', id: randomUUID(), orderId: blocked.id, slotKey,
+    revisions: { [blocked.id]: {} } }), /no está disponible/);
+  assert.equal((await save(await ownerRequest(blocked, [blocked], { slotKey }))).ownerException, true);
   assert.equal((await readPickupCalendar('2026-12', db)).appointments.find(row => row.orderId === blocked.id).needsReschedule, false);
 });
 
@@ -291,7 +317,7 @@ test('the real Admin and customer routes select their own actor and reject crede
   }
 });
 
-test('the mobile Admin editor coordinates two orders and the private page displays the exception without controls', async t => {
+test('the mobile Admin editor coordinates 15 orders and the private page displays the exception without controls', async t => {
   const realFetch = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', (resource, ...args) => {
     const url = new URL(resource instanceof Request ? resource.url : resource);
@@ -301,6 +327,8 @@ test('the mobile Admin editor coordinates two orders and the private page displa
   const group = randomUUID();
   const first = await seed([item('301'), item('302', '2026-12-06')], { group });
   const second = await seed([item('303', '2026-12-09')], { group });
+  const additional = [];
+  for (let i = 304; i < 317; i++) additional.push(await seed([item(String(i))], { group }));
   const browser = await chromium.launch();
   const previous = process.env.ADMIN_TOKEN;
   process.env.ADMIN_TOKEN = credential;
@@ -328,15 +356,16 @@ test('the mobile Admin editor coordinates two orders and the private page displa
     }, { order: first, token: credential });
     const editor = page.locator('[data-owner-pickup-form]');
     await editor.getByRole('checkbox', { name: /Item 303/ }).check();
+    for (let i = 304; i < 317; i++) await editor.getByRole('checkbox', { name: new RegExp(`Item ${i}`) }).check();
     await editor.getByText(/Fecha habitual.*2026-12-06 a 2026-12-12/).waitFor();
     await editor.getByLabel('Fecha', { exact: true }).fill('2026-12-14');
     await editor.getByLabel('Inicio').fill('06:15');
     await editor.getByLabel('Fin').fill('06:45');
     await editor.getByRole('button', { name: 'Guardar retiro' }).click();
     await page.getByRole('status').filter({ hasText: 'Retiro guardado como excepción' }).waitFor();
-    const rows = await scheduledRows([first.id, second.id]);
+    const rows = await scheduledRows([first.id, second.id, ...additional.map(order => order.id)]);
     assert.equal(new Set(rows.map(row => row.timing_key)).size, 1);
-    assert.deepEqual(rows.map(row => row.slot_key), Array(2).fill('2026-12-14|06:15-06:45|OWNER_EXCEPTION'));
+    assert.deepEqual(rows.map(row => row.slot_key), Array(15).fill('2026-12-14|06:15-06:45|OWNER_EXCEPTION'));
     await page.evaluate(({ order, access }) => setupPickupScheduler(order, access), { order: first, access: privateAccess });
     const customer = page.locator('#pickup-scheduler');
     await customer.getByText('Excepción de horario autorizada por el propietario.').waitFor();

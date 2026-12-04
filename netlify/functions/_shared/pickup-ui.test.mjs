@@ -8,11 +8,27 @@ const customer = await readFile(new URL('../../../js/checkout.js', import.meta.u
 const admin = await readFile(new URL('../../../js/admin.js', import.meta.url), 'utf8') + '\n' +
   await readFile(new URL('../../../js/admin-retiros.js', import.meta.url), 'utf8');
 const oldSlot = '2026-11-02|08:00-12:00';
-const newSlot = '2026-11-03|13:00-14:00';
+const newSlot = '2026-12-06|13:00-14:00';
 const part = () => ({ timingKey: 'IMMEDIATE', timingLabel: 'Retiro inmediato', schedulingEligible: true, eligible: false,
   items: [{ productId: '381', itemNumber: 381, quantity: 2 }], schedulableItemIds: ['381'],
   appointment: { status: 'SCHEDULED', slotKey: oldSlot, revision: 4 },
-  slots: [{ key: newSlot, remaining: 1 }, { key: '2026-11-03|14:00-15:00', remaining: 0 }] });
+  slots: [{ key: newSlot, selected: false }] });
+
+test('the OWNER calendar shows availability and counts visits separately from linked orders', () => {
+  const day = '2026-12-06';
+  const calendar = {};
+  const appointments = Array.from({ length: 20 }, (_, i) => ({
+    slotKey: newSlot, orderId: `synthetic-${i}`, timingKey: 'IMMEDIATE',
+    ...(i < 15 ? { coordinationKey: 'COORDINATED:synthetic' } : {}),
+  }));
+  runInNewContext(`${admin}\nRETIROS.data = data; drawRetirosCalendar(target);`, {
+    window: { addEventListener() {} },
+    document: { readyState: 'loading', addEventListener() {} },
+    data: { month: '2026-12', days: [{ date: day, ranges: [['13:00', '14:00']] }], appointments, blocks: [] },
+    target: { querySelector: () => calendar, querySelectorAll: () => [] },
+  });
+  assert.match(calendar.innerHTML, /2026-12-06: con disponibilidad, 6 turnos, 0 bloqueos/);
+});
 
 function scenario(kind, { fail = false, data = part() } = {}) {
   const calls = [], listeners = new Map();
@@ -39,7 +55,7 @@ function scenario(kind, { fail = false, data = part() } = {}) {
       const payload = options.body ? JSON.parse(options.body) : null;
       calls.push({ url, payload });
       if (payload && fail) return { ok: false, status: 409, headers: new Headers({ 'content-type': 'application/json' }),
-        json: async () => ({ error: 'Este horario ya está completo. Elegí otro.' }) };
+        json: async () => ({ error: 'Este horario está bloqueado. Elegí otro.' }) };
       if (payload) data = { ...data, appointment: { status: 'SCHEDULED', slotKey: newSlot, revision: 5 } };
       const result = url === '/api/admin/pickup' && !payload
         ? { upcoming: [{ slotKey: data.appointment.slotKey, orderId: 'VM-TEST', buyer: '<Synthetic>',
@@ -83,8 +99,8 @@ for (const kind of ['customer', 'admin']) {
     await s.setup({ id: 'VM-TEST' }, 'synthetic-access');
     assert.match(s.target.innerHTML, /2026-11-02 · 08:00-12:00/);
     assert.match(s.target.innerHTML, /Hora de Paraguay.*turnos de una hora/);
-    assert.match(s.target.innerHTML, /2026-11-03 · 13:00-14:00.*1 lugar/);
-    assert.doesNotMatch(s.target.innerHTML, /value="2026-11-03\|14:00-15:00"/);
+    assert.match(s.target.innerHTML, /2026-12-06 · 13:00-14:00<\/option>/);
+    assert.doesNotMatch(s.target.innerHTML, /lugar\(es\)/);
     assert.doesNotMatch(s.target.innerHTML, /value="2026-11-02\|08:00-12:00"/);
     assert.ok(s.calls.every(c => c.payload === null));
   });
@@ -95,7 +111,7 @@ for (const kind of ['customer', 'admin']) {
     await s.submit();
     assert.match(s.target.innerHTML, /2026-11-02 · 08:00-12:00/);
     assert.equal(s.error.hidden, false);
-    assert.match(s.error.textContent, /completo/);
+    assert.match(s.error.textContent, /bloqueado/);
     assert.equal(s.button.disabled, false);
     assert.equal(s.calls.filter(c => c.payload).length, 1);
     assert.equal(s.calls.filter(c => !c.payload).length, 1);
@@ -112,10 +128,10 @@ for (const kind of ['customer', 'admin']) {
     assert.equal(posts[0].payload.slotKey, newSlot);
     if (kind === 'customer') assert.equal(posts[0].payload.access, 'synthetic-access');
     else {
-      assert.match(s.upcoming.innerHTML, /2026-11-03 · 13:00-14:00/);
+      assert.match(s.upcoming.innerHTML, /2026-12-06 · 13:00-14:00/);
       assert.match(s.upcoming.innerHTML, /&lt;Synthetic&gt;/);
     }
-    assert.match(s.target.innerHTML, /2026-11-03 · 13:00-14:00/);
+    assert.match(s.target.innerHTML, /2026-12-06 · 13:00-14:00/);
   });
 
   test(`${kind} retains appointment history for an inactive order without offering scheduling`, async () => {

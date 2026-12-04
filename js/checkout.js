@@ -1185,8 +1185,8 @@ async function setupPickupScheduler(order, access) {
               <label>${appointment ? 'Cambiar horario' : 'Elegí un horario'}
                 <select name="slotKey" required>
                   <option value="">Seleccioná fecha y horario</option>
-                  ${(part.slots || []).filter(slot => slot.remaining > 0 || slot.selected).map(slot =>
-                    `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))} · ${slot.remaining} lugar(es)</option>`).join('')}
+                  ${(part.slots || []).map(slot =>
+                    `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))}</option>`).join('')}
                 </select>
               </label>
               <button class="primary-action" type="submit">${appointment ? 'Cambiar retiro' : 'Agendar retiro'}</button>
@@ -1234,7 +1234,7 @@ async function setupPickupScheduler(order, access) {
 function customerCoordinatedPickupMarkup(coordinated) {
   if (!coordinated) return '';
   const { appointments, option } = coordinated;
-  const slots = option?.slots.filter(slot => slot.remaining > 0 || slot.selected) || [];
+  const slots = option?.slots || [];
   return `${appointments.map(appointment => `<section class="pickup-fulfillment-card">
     <h3>Retiro coordinado</h3>
     <p><strong>Horario confirmado:</strong> ${escapeHtml(appointment.slotKey.replace('|', ' · '))}</p>
@@ -1245,7 +1245,7 @@ function customerCoordinatedPickupMarkup(coordinated) {
     ${slots.length ? `<section class="pickup-fulfillment-card"><h3>Retirar juntos los artículos pendientes</h3>
       <form data-customer-coordinated-pickup><label>Horario<select name="slotKey" required>
         <option value="">Seleccioná fecha y horario</option>${slots.map(slot =>
-        `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))} · ${slot.remaining} lugar(es)</option>`).join('')}
+        `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))}</option>`).join('')}
       </select></label><button class="primary-action" type="submit">${option.appointment ? 'Cambiar retiro conjunto' : 'Agendar retiro conjunto'}</button>
       <p class="form-error" role="alert" hidden></p></form></section>` : ''}`;
 }

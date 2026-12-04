@@ -5,9 +5,9 @@ import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import { pickupWritesPaused, requirePickupWrites } from './pickup-write-control.mjs';
 import { queueOrderNotifications } from './seller-notifications.mjs';
 import { validPickupDate } from './pickup-calendar.mjs';
-import { activeOrderSql, appointmentJson, availablePickupSlots, normalPickupSlotKeys } from './pickup.mjs';
+import { appointmentJson, availablePickupSlots, normalPickupSlotKeys } from './pickup.mjs';
 import { normalizeProductId } from './fulfillment-batches-core.mjs';
-import { appointmentItems, coordinationPrefix, isCoordinatedPickup, pickupTime, pickupVisitSql, readDeliveredPickupItems } from './pickup-appointment.mjs';
+import { appointmentItems, coordinationPrefix, isCoordinatedPickup, pickupTime, readDeliveredPickupItems } from './pickup-appointment.mjs';
 
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
@@ -89,16 +89,9 @@ export async function customerCoordinatedPickup(orderId, client = database().poo
   const remaining = outstandingItems(order, delivered);
   const eligible = eligibleForCustomerCoordination(parts, remaining, customerAppointment) &&
     coordinated.every(appointment => appointment.changed_by === 'CUSTOMER');
-  const remainingIds = new Set(remaining.map(item => item.productId));
-  const replacedKeys = rows.filter(row => {
-    if (row === customerAppointment) return true;
-    const members = appointmentItems(order, row.timing_key, row.item_ids);
-    return members.length && members.every(item => remainingIds.has(item.productId));
-  }).map(row => row.timing_key);
   const option = eligible && !await pickupWritesPaused() ? {
     appointment: appointmentJson(customerAppointment), revisions: activeRevisions(rows),
-    slots: await availablePickupSlots(normalPickupSlotKeys(remaining), orderId, replacedKeys,
-      appointmentJson(customerAppointment)),
+    slots: await availablePickupSlots(normalPickupSlotKeys(remaining), appointmentJson(customerAppointment)),
   } : null;
   return { appointments, option };
 }
@@ -202,22 +195,13 @@ export async function changeCoordinatedPickup({ orderId, id, slotKey, selections
 
     let ownerException = false;
     if (slotKey !== null) {
-      const replaced = [...current, ...moveFrom.filter(entry => !entry.remaining.length).map(entry => entry.row)];
       // An uncommitted hold can expire while a booking waits for the date lock.
       customerEligible &&= [...requested.keys()].every(id => orderSchedulingEligible(orders.get(id)));
       const regularWindow = normalPickupSlotKeys(items).includes(slotKey);
-      const occupied = (await client.query(`SELECT DISTINCT ${pickupVisitSql('a')} AS visit,a.order_id,a.timing_key
-        FROM pickup_appointments a JOIN checkout_attempts c USING (order_id)
-        WHERE a.status='SCHEDULED' AND (a.timing_key LIKE 'COORDINATED:%' AND a.changed_by='ADMIN' OR ${activeOrderSql('c')})
-          AND split_part(a.slot_key,'|',1)=split_part($1,'|',1)
-          AND split_part(split_part(a.slot_key,'|',2),'-',1)<split_part(split_part($1,'|',2),'-',2)
-          AND split_part(split_part(a.slot_key,'|',2),'-',2)>split_part(split_part($1,'|',2),'-',1)`, [slotKey])).rows;
-      const count = new Set(occupied.filter(row => !replaced.some(old => old.order_id === row.order_id && old.timing_key === row.timing_key))
-        .map(row => JSON.stringify(row.visit))).size;
       const blocked = (await client.query(`SELECT 1 FROM pickup_blackouts WHERE pickup_date=split_part($1,'|',1)::date
         AND start_time<split_part(split_part($1,'|',2),'-',2)::time
         AND end_time>split_part(split_part($1,'|',2),'-',1)::time LIMIT 1`, [slotKey])).rows.length > 0;
-      ownerException = !customerEligible || !regularWindow || blocked || count >= PICKUP_RULES.defaultCapacityPerWindow;
+      ownerException = !customerEligible || !regularWindow || blocked;
       if (!owner && ownerException) throw fail('Ese horario no está disponible para todos los artículos del pedido.');
     }
 
