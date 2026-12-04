@@ -237,7 +237,7 @@ export async function changeCoordinatedPickup({ orderId, id, slotKey, selections
         revision=pickup_appointments.revision+1,updated_at=clock_timestamp() RETURNING revision`,
       [selectedId, timingKey, storedSlot, actor, itemIds])).rows[0];
       const old = current.find(row => row.order_id === selectedId) || moveFrom.find(entry => entry.row.order_id === selectedId)?.row;
-      // Keep the usual seller notification pair to one pair per visit.
+      // Queue one seller pickup notice per coordinated visit.
       if (selectedId !== requested.keys().next().value) continue;
       await notify(client, { key: `pickup:${selectedId}:${timingKey}:${saved.revision}`, order: orders.get(selectedId),
         type: old ? 'PICKUP_CHANGED' : 'PICKUP_SCHEDULED', details: { oldSlot: pickupTime(old?.slot_key), slot: slotKey, actor,

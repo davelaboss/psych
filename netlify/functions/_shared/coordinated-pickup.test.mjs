@@ -119,10 +119,13 @@ test('one owner visit handles mixed, partial and multiple orders with no busines
   assert.equal(booked.length, 2);
   assert.ok(booked.every(row => row.timing_key === result.timingKey && row.slot_key.endsWith('|OWNER_EXCEPTION') && row.revision === 1));
   assert.deepEqual(booked.find(row => row.order_id === first.id).item_ids, ['a', 'b']);
-  const notices = (await db.query('SELECT * FROM seller_notifications WHERE order_id=ANY($1::text[])', [ids])).rows;
-  assert.equal(notices.length, 2);
-  assert.ok(notices.every(notice => notice.recipient_role === 'SELLER'));
-  assert.equal(notices.filter(notice => notice.event_key.endsWith(':seller:agenda')).length, 1);
+  const notifications = async () =>
+    (await db.query('SELECT * FROM seller_notifications WHERE order_id=ANY($1::text[]) ORDER BY created_at', [ids])).rows;
+  const notices = await notifications();
+  assert.equal(notices.length, 1);
+  const [notice] = notices;
+  assert.equal(notice.recipient_role, 'SELLER');
+  assert.equal(notice.subject, `Retiro agendado · ${notice.order_id}`);
   const move = await ownerRequest(first, [{ ...first, items: first.items.slice(0, 2) }, second], {
     id: request.id, slotKey: '2026-12-20|23:40-24:00',
   });
@@ -139,8 +142,12 @@ test('one owner visit handles mixed, partial and multiple orders with no busines
   const schedule = await readPickupCalendar('2026-12', db);
   assert.equal(schedule.appointments.filter(appointment => appointment.coordinationKey === result.timingKey).length, 2);
   assert.ok(schedule.appointments.filter(appointment => appointment.coordinationKey === result.timingKey).every(appointment => appointment.ownerException));
+  const beforeCancel = await notifications();
+  assert.deepEqual(beforeCancel.map(row => row.subject),
+    [notice.subject, `Retiro modificado · ${notice.order_id}`]);
   const cancel = await ownerRequest(first, [], { id: request.id, slotKey: null });
   await save(cancel);
+  assert.deepEqual(await notifications(), beforeCancel);
   await assert.rejects(save(request), /fue cancelado/);
   assert.equal((await scheduledRows(ids)).length, 0);
   assert.deepEqual(await business(), before);

@@ -275,11 +275,13 @@ for (const delayed of [false, true]) for (const actor of ['CUSTOMER', 'ADMIN']) 
       assert.equal(replacement.slotKey, keys[1]);
       assert.deepEqual(await state(), before);
       assert.equal(deriveOrderFulfillmentParts(await getOrderSnapshot(order.id))[0].handoverEligible, part.handoverEligible);
-      const notices = await rows("SELECT * FROM seller_notifications WHERE event_type LIKE 'PICKUP_%'");
-      assert.equal(notices.length, 4);
+      const pickupNotices = () => rows("SELECT * FROM seller_notifications WHERE event_type LIKE 'PICKUP_%' ORDER BY event_key");
+      const notices = await pickupNotices();
+      assert.deepEqual(notices.map(row => row.event_type), ['PICKUP_SCHEDULED', 'PICKUP_CHANGED']);
       assert.ok(notices.every(row => row.recipient_role === 'SELLER'));
-      assert.ok(notices.filter(row => !row.payload.kind).every(row => /Agendar no confirma pagos/.test(row.message)));
+      assert.ok(notices.every(row => /Agendar no confirma pagos/.test(row.message)));
       await change(null);
+      assert.deepEqual(await pickupNotices(), notices);
       assert.deepEqual(await state(), before);
       assert.equal((await rows('SELECT status FROM pickup_appointments'))[0].status, 'CANCELLED');
     });
@@ -401,17 +403,15 @@ test('pickup scheduling/rescheduling enqueue once; unchanged and cancelled appoi
   assert.equal(appointment.status, 'CANCELLED');
   assert.equal(appointment.slot_key, null);
   const pickups = await rows("SELECT * FROM seller_notifications WHERE event_type LIKE 'PICKUP_%' ORDER BY created_at");
-  assert.deepEqual(pickups.map(row => row.event_type), ['PICKUP_SCHEDULED', 'PICKUP_SCHEDULED',
-    'PICKUP_CHANGED', 'PICKUP_CHANGED']);
-  for (const row of pickups.filter(row => !row.payload.kind)) {
+  assert.deepEqual(pickups.map(row => row.event_type), ['PICKUP_SCHEDULED', 'PICKUP_CHANGED']);
+  for (const row of pickups) {
     assert.equal(row.recipient_role, 'SELLER');
+    assert.deepEqual(row.payload, { orderId: order.id });
     assert.match(row.message, /Hola María\./);
     assert.match(row.message, /Fecha:\n[0-9]+ de diciembre de 2026\n\nHora:\n08:00 a 12:00/);
     assert.ok(row.message.includes(`/pedido/${order.id}?access=`));
     assert.doesNotMatch(row.message, /canceló|administrativ/);
   }
-  assert.ok(pickups.filter(row => row.payload.kind).every(row => row.recipient_role === 'SELLER'
-    && row.message === null && row.payload.appointmentRevision > 0));
 });
 
 test('order cancellation and reservation expiration keep business behavior without emails', async () => {
@@ -439,12 +439,13 @@ test('order cancellation and reservation expiration keep business behavior witho
 });
 
 async function historical(orderId, { key = randomUUID(), role = 'SELLER', type = 'ORDER_CREATED',
-  status = 'PENDING', age = '1 hour', error = null, subject = 'Historical message', lease = '-1 minute' } = {}) {
+  status = 'PENDING', age = '1 hour', error = null, subject = 'Historical message', lease = '-1 minute',
+  payload = {}, message = 'Hola María. Mensaje para compartir.' } = {}) {
   await db.query(`INSERT INTO seller_notifications
     (event_key,order_id,event_type,payload,recipient_role,recipient_email,subject,message,status,created_at,lease_until,last_error)
-    VALUES($1,$2,$3,'{}',$4,'stale-buyer@example.com',$5,'Hola María. Mensaje para compartir.',$6,
-      clock_timestamp()-$7::interval,clock_timestamp()+$8::interval,$9)`,
-  [key, orderId, type, role, subject, status, age, lease, error]);
+    VALUES($1,$2,$3,$4,$5,'stale-buyer@example.com',$6,$7,$8,
+      clock_timestamp()-$9::interval,clock_timestamp()+$10::interval,$11)`,
+  [key, orderId, type, JSON.stringify(payload), role, subject, message, status, age, lease, error]);
   return key;
 }
 
@@ -516,12 +517,14 @@ test('missing or invalid seller configuration fails closed without claiming or s
   assert.deepEqual(calls, []);
 });
 
-test('the final send guard independently rejects customer, unauthorized and cancelled-pickup rows', async () => {
+test('the final send guard independently rejects customer, unauthorized and retired pickup rows', async () => {
   const calls = mockProvider();
   for (const forbidden of [
     { recipient_role: 'CUSTOMER', event_type: 'ORDER_CREATED' },
     { recipient_role: 'SELLER', event_type: 'ORDER_RESERVATION_EXPIRED' },
     { recipient_role: 'SELLER', event_type: 'PICKUP_CHANGED', subject: 'Retiro cancelado · VM-TEST' },
+    { recipient_role: 'SELLER', event_type: 'PICKUP_CHANGED', subject: 'Retiro modificado · VM-TEST',
+      payload: { kind: 'PICKUP_AGENDA_V1' } },
   ]) {
     const row = { event_key: 'synthetic-unsafe-row', order_id: 'VM-TEST', ...forbidden };
     query = async sql => ({ rows: sql.startsWith('SELECT * FROM seller_notifications') ||
@@ -543,7 +546,7 @@ test('delivery failures preserve committed order/payment/pickup state and retrie
   const committed = await state();
   const failed = mockProvider(500);
   await drainSellerNotifications(20);
-  assert.equal(failed.length, 5);
+  assert.equal(failed.length, 4);
   assert.ok((await rows()).every(row => row.status === 'RETRYABLE' && row.attempts === 1));
   assert.deepEqual(await state(), committed);
   await db.exec("UPDATE seller_notifications SET lease_until=clock_timestamp()-interval '1 minute'");
@@ -556,7 +559,7 @@ test('delivery failures preserve committed order/payment/pickup state and retrie
   assert.deepEqual(await state(), committed);
   assert.equal((await rows('SELECT order_snapshot FROM checkout_attempts WHERE order_id=$1', [order.id]))[0].order_snapshot.paymentState, 'FULLY_PAID');
   await drainSellerNotifications(20);
-  assert.equal(retried.length, 5);
+  assert.equal(retried.length, 4);
 });
 
 test('claim preserves retry age, active-lease, uncertain and success restrictions', async () => {
@@ -657,24 +660,21 @@ test('a full legacy window permits its own replacement; failed replacement retai
   assert.equal(result.revision, 2);
 });
 
-test('failure to enqueue either pickup message rolls back the replacement and both outbox rows', async t => {
+test('failure to enqueue the pickup notice rolls back the appointment replacement', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
-  for (const failAgenda of [false, true]) {
-    const legacy = await fixturePickup('2026-12-07|08:00-12:00');
-    const before = await rows();
-    query = (sql, params = []) => {
-      if (sql.includes('INSERT INTO seller_notifications') && params[0].endsWith(failAgenda ? ':agenda' : ':seller')) {
-        throw new Error('Synthetic pickup outbox failure');
-      }
-      return db.query(sql, params);
-    };
-    await assert.rejects(changePickup({ orderId: legacy.id, timingKey: 'IMMEDIATE',
-      slotKey: '2026-12-07|10:00-11:00', actor: 'ADMIN' }), /outbox failure/);
-    assert.equal((await rows('SELECT slot_key FROM pickup_appointments WHERE order_id=$1', [legacy.id]))[0].slot_key,
-      '2026-12-07|08:00-12:00');
-    assert.deepEqual(await rows(), before);
-    query = (sql, params = []) => db.query(sql, params);
-  }
+  const legacy = await fixturePickup('2026-12-07|08:00-12:00');
+  const before = await rows();
+  query = (sql, params = []) => {
+    if (sql.includes('INSERT INTO seller_notifications') && params[0].endsWith(':seller')) {
+      throw new Error('Synthetic pickup outbox failure');
+    }
+    return db.query(sql, params);
+  };
+  await assert.rejects(changePickup({ orderId: legacy.id, timingKey: 'IMMEDIATE',
+    slotKey: '2026-12-07|10:00-11:00', actor: 'ADMIN' }), /outbox failure/);
+  assert.equal((await rows('SELECT slot_key FROM pickup_appointments WHERE order_id=$1', [legacy.id]))[0].slot_key,
+    '2026-12-07|08:00-12:00');
+  assert.deepEqual(await rows(), before);
 });
 
 test('upcoming schedule excludes finished and cancelled appointments using Paraguay end times', async t => {
@@ -691,139 +691,34 @@ test('upcoming schedule excludes finished and cancelled appointments using Parag
   assert.deepEqual(await listUpcomingPickups({ now: new Date('2026-11-02T13:00:00-03:00') }), []);
 });
 
-test('first agenda dispatch reads all committed changes chronologically with buyer, type, item IDs and quantities', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-02T07:00:00-03:00') });
-  const late = await fixturePickup('2026-12-10|15:00-16:00', {
-    timingKey: 'DELAYED:2026-12-09:2026-12-12', buyer: { name: 'Zulma', phone: '+595 333' },
-    items: [{ productId: 'delayed-product', itemNumber: 474, quantity: 2, saleMode: 'DELAYED',
-      pickupWindowStart: '2026-12-09', pickupWindowEnd: '2026-12-12' }],
-  });
-  const { order, change } = await scheduledOrder();
-  await change(slots[0]);
-  // This different order commits after the notification was queued. It must
-  // appear on the first dispatch; the changed order must show its latest slot.
-  const early = await fixturePickup('2026-11-02|08:00-12:00', {
-    buyer: { name: 'Ana <synthetic>', phone: '+595 111' },
-    items: [{ productId: 'legacy-product', itemNumber: 381, quantity: 3, saleMode: 'IMMEDIATE' }],
-  });
-  await change(slots[1]);
-  const calls = mockProvider();
-  await drainSellerNotifications(100);
-  const agendas = calls.filter(c => c.key.endsWith(':agenda'));
-  assert.equal(agendas.length, 2);
-  for (const agenda of agendas) {
-    assert.match(agenda.subject, /Agenda administrativa.*solo vendedor/);
-    assert.deepEqual(agenda.to, ['seller@example.com']);
-    assert.match(agenda.text, /SOLO VENDEDOR.*No compartir/);
-    assert.match(agenda.text, /Generada: .*America\/Asuncion \(Paraguay\)/);
-    const schedule = agenda.text.split('Agenda completa')[1];
-    assert.ok(schedule.indexOf(early.id) < schedule.indexOf(order.id));
-    assert.ok(schedule.indexOf(order.id) < schedule.indexOf(late.id));
-    assert.match(schedule, /Ana <synthetic>.*Teléfono: \+595 111/);
-    assert.match(schedule, /08:00 a 12:00/);
-    assert.match(schedule, /#381 · ID legacy-product · cantidad 3/);
-    assert.match(schedule, /Zulma.*Teléfono: \+595 333/);
-    assert.match(schedule, /#474 · ID delayed-product · cantidad 2/);
-    assert.match(schedule, /Retiro inmediato/);
-    assert.match(schedule, /Retiro posterior/);
-    assert.ok(schedule.includes('10 de diciembre de 2026'));
-    assert.ok(!schedule.includes('9 de diciembre de 2026'));
-  }
-  assert.match(agendas[0].text, /Cambio: Retiro creado/);
-  assert.match(agendas[1].text, /Cambio: Retiro reprogramado/);
-  const ready = calls.filter(c => c.key.startsWith(`pickup:${order.id}:`) && !c.key.endsWith(':agenda'));
-  assert.equal(ready.length, 2);
-  for (const email of ready) assert.doesNotMatch(email.text, /Zulma|Ana <synthetic>|Agenda completa/);
-});
-
-test('uncertain delivery retries freeze both pickup bodies and keys while newer changes get a fresh agenda', async () => {
-  const { order, change } = await scheduledOrder();
-  await change(slots[0]);
-  await db.exec("DELETE FROM seller_notifications WHERE event_type NOT LIKE 'PICKUP_%'");
-  const failed = [];
-  globalThis.fetch = async (_url, options) => {
-    failed.push({ ...JSON.parse(options.body), key: options.headers['Idempotency-Key'] });
-    throw new Error('Synthetic provider timeout after possible acceptance');
-  };
-  await drainSellerNotifications(20);
-  assert.equal(failed.length, 2);
-  await change(slots[1]);
-  await db.exec("UPDATE seller_notifications SET lease_until=clock_timestamp()-interval '1 minute' WHERE status='RETRYABLE'");
-  const delivered = mockProvider();
-  await drainSellerNotifications(20);
-  for (const attempt of failed) {
-    const retried = delivered.find(c => c.key === attempt.key);
-    assert.deepEqual(retried, attempt);
-  }
-  const newAgenda = delivered.find(c => c.key.endsWith(':2:seller:agenda'));
-  assert.ok(newAgenda.text.split('Agenda completa')[1].includes('10 de diciembre de 2026'));
-  assert.equal((await rows('SELECT slot_key FROM pickup_appointments WHERE order_id=$1', [order.id]))[0].slot_key, slots[1]);
-  await drainSellerNotifications(20);
-  assert.equal(delivered.length, 4);
-});
-
-test('agenda generation failure releases its claim and leaves both durable messages recoverable', async () => {
-  const { change } = await scheduledOrder();
-  await change(slots[0]);
-  await db.exec("DELETE FROM seller_notifications WHERE event_type NOT LIKE 'PICKUP_%'");
-  query = (sql, params = []) => {
-    if (sql.includes('FROM pickup_appointments a JOIN checkout_attempts')) throw new Error('Synthetic agenda read failure');
-    return db.query(sql, params);
-  };
-  const calls = mockProvider();
-  await dispatchSellerNotificationsSafely();
-  const [agenda] = await rows("SELECT * FROM seller_notifications WHERE event_key LIKE '%:agenda'");
-  assert.equal(agenda.status, 'PENDING');
-  assert.equal(agenda.attempts, 0);
-  assert.equal(calls.length, 1);
-  query = (sql, params = []) => db.query(sql, params);
-  await drainSellerNotifications(20);
-  assert.equal(calls.length, 2);
-  assert.ok((await rows()).every(r => r.status === 'SENT'));
-});
-
-test('administrative-looking historical rows without the complete new envelope remain untouched', async () => {
+test('queued administrative schedules are skipped without blocking ordinary delivery', async () => {
   const { order } = await created();
-  await db.exec('DELETE FROM seller_notifications');
-  for (const status of ['PENDING', 'RETRYABLE', 'SENDING']) {
-    for (const role of ['SELLER', 'CUSTOMER']) {
-      await historical(order.id, { type: 'PICKUP_CHANGED', role, status,
-        subject: `Agenda administrativa de retiros (solo vendedor) · ${order.id}` });
+  const [orderNotice] = await rows();
+  const agendaKeys = [];
+  for (const type of ['PICKUP_SCHEDULED', 'PICKUP_CHANGED']) {
+    const statuses = ['PENDING', 'RETRYABLE', 'SENDING'];
+    for (const [index, status] of statuses.entries()) {
+      const appointmentRevision = (type === 'PICKUP_SCHEDULED' ? 1 : 4) + index;
+      agendaKeys.push(await historical(order.id, {
+        type, status, key: `pickup:${order.id}:IMMEDIATE:${appointmentRevision}:seller:agenda`,
+        subject: `Agenda administrativa de retiros (solo vendedor) · ${order.id}`,
+        payload: { kind: 'PICKUP_AGENDA_V1', orderId: order.id, timingKey: 'IMMEDIATE',
+          appointmentRevision, slot: slots[0] },
+        message: status === 'PENDING' ? null : 'Synthetic frozen pickup schedule',
+      }));
     }
   }
-  const before = await rows();
+  agendaKeys.push(await historical(order.id, { type: 'PICKUP_CHANGED',
+    subject: `Agenda administrativa de retiros (solo vendedor) · ${order.id}` }));
+  const agendaRows = () => rows(
+    'SELECT * FROM seller_notifications WHERE event_key=ANY($1::text[]) ORDER BY event_key', [agendaKeys]);
+  const before = await agendaRows();
   const calls = mockProvider();
-  await drainSellerNotifications(100);
-  assert.deepEqual(calls, []);
-  assert.deepEqual(await rows(), before);
-});
-
-test('each pickup email retries independently when only its provider request fails', async () => {
-  for (const failAgenda of [false, true]) {
-    await db.exec('ALTER TABLE item_payment_decisions DISABLE TRIGGER item_payment_decisions_no_truncate');
-  await db.exec('TRUNCATE cart_sessions,operational_inventory RESTART IDENTITY CASCADE');
-    const { change } = await scheduledOrder();
-    await change(slots[0]);
-    await db.exec("DELETE FROM seller_notifications WHERE event_type NOT LIKE 'PICKUP_%'");
-    const first = [];
-    globalThis.fetch = async (_url, options) => {
-      const key = options.headers['Idempotency-Key'];
-      first.push(key);
-      return new Response(JSON.stringify({ id: 'mock-id' }), {
-        status: key.endsWith(':agenda') === failAgenda ? 503 : 200 });
-    };
-    await drainSellerNotifications(20);
-    assert.equal(first.length, 2);
-    assert.equal((await rows()).filter(r => r.status === 'SENT').length, 1);
-    const [retry] = (await rows()).filter(r => r.status === 'RETRYABLE');
-    assert.equal(retry.event_key.endsWith(':agenda'), failAgenda);
-    await db.exec("UPDATE seller_notifications SET lease_until=clock_timestamp()-interval '1 minute' WHERE status='RETRYABLE'");
-    const retried = mockProvider();
-    await drainSellerNotifications(20);
-    assert.deepEqual(retried.map(c => c.key), [retry.event_key]);
-    assert.ok((await rows()).every(r => r.status === 'SENT'));
-    assert.equal((await rows('SELECT status FROM pickup_appointments'))[0].status, 'SCHEDULED');
-  }
+  await drainSellerNotifications(1);
+  assert.deepEqual(calls.map(call => call.key), [orderNotice.event_key]);
+  assert.equal((await scheduledNotificationRetry()).status, 200);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(await agendaRows(), before);
 });
 
 test('a slot that starts while waiting for the day lock is rejected without losing the old appointment', async t => {
@@ -856,7 +751,7 @@ async function pickupBehindBacklog(count, { reschedule = false } = {}) {
   return order;
 }
 
-test('scheduled backlog worker delivers both new and rescheduled pickup pairs across bounded runs without user action', async () => {
+test('scheduled backlog worker delivers new and rescheduled pickup notices across bounded runs without user action', async () => {
   assert.equal(notificationRetryConfig.schedule, '*/5 * * * *');
   await pickupBehindBacklog(45, { reschedule: true });
   const calls = mockProvider();
@@ -864,10 +759,10 @@ test('scheduled backlog worker delivers both new and rescheduled pickup pairs ac
   assert.equal(calls.length, 2);
   assert.ok(calls.every(c => c.key.startsWith('backlog:')));
   const pending = await rows("SELECT * FROM seller_notifications WHERE event_type LIKE 'PICKUP_%'");
-  assert.equal(pending.length, 4);
+  assert.equal(pending.length, 2);
   assert.ok(pending.every(r => r.status === 'PENDING' && r.attempts === 0));
   // Only the actual scheduled handler runs from here; no order/pickup/UI action.
-  for (const expected of [22, 42, 49]) {
+  for (const expected of [22, 42, 47]) {
     assert.equal((await scheduledNotificationRetry()).status, 200);
     assert.equal(calls.length, expected);
   }
@@ -875,15 +770,14 @@ test('scheduled backlog worker delivers both new and rescheduled pickup pairs ac
   assert.ok(delivered.every(r => r.status === 'SENT' && r.attempts === 1));
   const pickups = delivered.filter(r => r.event_type.startsWith('PICKUP_'));
   assert.deepEqual(pickups.map(r => r.event_type),
-    ['PICKUP_SCHEDULED', 'PICKUP_SCHEDULED', 'PICKUP_CHANGED', 'PICKUP_CHANGED']);
-  assert.equal(pickups.filter(r => r.event_key.endsWith(':agenda')).length, 2);
+    ['PICKUP_SCHEDULED', 'PICKUP_CHANGED']);
   assert.ok(calls.every(c => c.to.length === 1 && c.to[0] === 'seller@example.com'));
-  assert.equal(new Set(calls.map(c => c.key)).size, 49);
+  assert.equal(new Set(calls.map(c => c.key)).size, 47);
   await scheduledNotificationRetry();
-  assert.equal(calls.length, 49);
+  assert.equal(calls.length, 47);
 });
 
-test('scheduled backlog worker advances past failed older messages and retries both pickup emails autonomously', async () => {
+test('scheduled backlog worker advances past failed older messages and retries pickup notices autonomously', async () => {
   await pickupBehindBacklog(23, { reschedule: true });
   const state = async () => ({ orders: await rows('SELECT * FROM checkout_attempts'),
     stock: await rows('SELECT * FROM operational_inventory'),
@@ -894,20 +788,20 @@ test('scheduled backlog worker advances past failed older messages and retries b
   globalThis.fetch = async (_url, options) => {
     const attempt = { ...JSON.parse(options.body), key: options.headers['Idempotency-Key'] };
     failed.push(attempt);
-    if (attempt.key.endsWith(':agenda')) throw new Error('Synthetic uncertain provider timeout');
+    if (attempt.subject.startsWith('Retiro agendado')) throw new Error('Synthetic uncertain provider timeout');
     return new Response(JSON.stringify({ id: 'mock-id' }), {
       status: attempt.key === 'backlog:0:seller' || attempt.key.startsWith('pickup:') ? 503 : 200 });
   };
   await dispatchSellerNotificationsSafely();
   await scheduledNotificationRetry();
   await scheduledNotificationRetry();
-  assert.equal(failed.length, 27);
+  assert.equal(failed.length, 25);
   assert.equal((await rows()).filter(r => r.status === 'SENT').length, 22);
   const retryable = (await rows()).filter(r => r.status === 'RETRYABLE');
-  assert.equal(retryable.length, 5); // One older message and all four pickup messages.
+  assert.equal(retryable.length, 3); // One older message and both pickup notices.
   assert.ok(retryable.every(r => r.attempts === 1 && r.lease_until));
   await scheduledNotificationRetry();
-  assert.equal(failed.length, 27); // Active retry leases prevent premature sending.
+  assert.equal(failed.length, 25); // Active retry leases prevent premature sending.
   await db.exec("UPDATE seller_notifications SET lease_until=clock_timestamp()-interval '1 second' WHERE status='RETRYABLE'");
   const retried = mockProvider();
   await scheduledNotificationRetry();
@@ -916,7 +810,7 @@ test('scheduled backlog worker advances past failed older messages and retries b
   assert.ok((await rows()).every(r => r.status === 'SENT'));
   assert.deepEqual(await state(), committed);
   await scheduledNotificationRetry();
-  assert.equal(retried.length, 5);
+  assert.equal(retried.length, 3);
 });
 
 test('scheduled backlog worker recovers durable pickup messages after a transient database failure', async () => {
@@ -936,10 +830,10 @@ test('scheduled backlog worker recovers durable pickup messages after a transien
     assert.deepEqual(await rows(), before);
     query = (sql, params = []) => db.query(sql, params);
     await scheduledNotificationRetry();
-    assert.equal(calls.length, 5);
-    assert.equal(calls.filter(c => c.key.startsWith('pickup:')).length, 2);
+    assert.equal(calls.length, 4);
+    assert.equal(calls.filter(c => c.key.startsWith('pickup:')).length, 1);
     assert.ok((await rows()).every(r => r.status === 'SENT' && r.attempts === 1));
     await scheduledNotificationRetry();
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 4);
   }
 });
