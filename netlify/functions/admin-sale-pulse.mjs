@@ -6,6 +6,7 @@ import {
 import { database, readPurchasableInventory, snapshotWithReservation } from './_shared/inventory-database.mjs';
 import {isOwnerRetainedOrder} from './_shared/owner-retention-core.mjs';
 import { deriveOrderFulfillmentParts, orderSchedulingEligible } from './_shared/order-fulfillments.mjs';
+import { isCoordinatedPickup } from './_shared/pickup-appointment.mjs';
 import { readCampaignPanel, updateRegularCampaign } from './_shared/regular-campaign.mjs';
 import {
   ANALYTICS_RETENTION_DAYS,
@@ -29,7 +30,8 @@ function eventRow(row) {
 }
 
 function operationalCounts(orderRows, appointmentRows, fulfillmentRows, decisions = []) {
-  const appointments = new Map(appointmentRows.map((row) => [
+  const scheduledRows = appointmentRows.filter(row => row.status === 'SCHEDULED');
+  const appointments = new Map(scheduledRows.map((row) => [
     `${row.order_id}\0${row.timing_key}`,
     row,
   ]));
@@ -37,17 +39,26 @@ function operationalCounts(orderRows, appointmentRows, fulfillmentRows, decision
     .filter((row) => row.all_delivered === true)
     .map((row) => `${row.order_id}\0${row.timing_key}`));
   let eligiblePickupsUnscheduled = 0;
-  let scheduledPickupsPending = 0;
+  const pendingVisits = new Set();
 
   for (const row of orderRows) {
     const order = { ...snapshotWithReservation(row), id: row.order_id };
-    if (!orderSchedulingEligible(order)) continue;
+    const active = orderSchedulingEligible(order);
+    const coordinated = scheduledRows.filter(appointment => appointment.order_id === order.id &&
+      isCoordinatedPickup(appointment.timing_key) && (active || appointment.changed_by === 'ADMIN'));
+    if (!active && !coordinated.length) continue;
     for (const part of deriveOrderFulfillmentParts(order, decisions.filter(e => e.order_id === row.order_id))) {
       const key = `${row.order_id}\0${part.timingKey}`;
       if (delivered.has(key)) continue;
-      const scheduled = appointments.get(key)?.status === 'SCHEDULED';
-      if (scheduled) scheduledPickupsPending += 1;
-      else if (part.schedulingEligible) eligiblePickupsUnscheduled += 1;
+      const covered = new Set();
+      for (const appointment of coordinated) {
+        const members = (appointment.item_ids || []).filter(id => part.itemIds.includes(id));
+        if (!members.length) continue;
+        pendingVisits.add(appointment.timing_key);
+        members.forEach(id => covered.add(id));
+      }
+      if (active && appointments.has(key)) pendingVisits.add(key);
+      else if (active && part.schedulableItemIds.some(id => !covered.has(id))) eligiblePickupsUnscheduled += 1;
     }
   }
 
@@ -56,7 +67,7 @@ function operationalCounts(orderRows, appointmentRows, fulfillmentRows, decision
       orderRows.map((row) => row.order_snapshot || {})
     ),
     eligiblePickupsUnscheduled,
-    scheduledPickupsPending,
+    scheduledPickupsPending: pendingVisits.size,
   };
 }
 
@@ -76,7 +87,7 @@ export async function loadSalePulseSnapshot(origin, dependencies = {}) {
     query(`SELECT order_id,committed_at,expires_at,order_snapshot,
         expires_at IS NOT NULL AND expires_at<=clock_timestamp() AS reservation_expired
       FROM checkout_attempts ORDER BY created_at,order_id`),
-    query(`SELECT order_id,timing_key,status
+    query(`SELECT order_id,timing_key,status,item_ids,changed_by
       FROM pickup_appointments`),
     query(`SELECT membership.order_id,batch.timing_key,
         bool_and(batch.status='DELIVERED') AS all_delivered

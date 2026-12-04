@@ -10,7 +10,7 @@ const DELAYED_FINAL_PAYMENT_WINDOW = '1–8 diciembre 2026';
 const FINAL_SALE_POLICY_VERSION = '2026-10-02-v1';
 const FINAL_SALE_SHORT_NOTICE = 'Importante: La mayoría de los artículos son usados. Todas las ventas son finales.';
 const NO_DELIVERY_NOTICE = 'No realizamos entregas. El comprador debe retirar su compra en nuestro domicilio en la fecha correspondiente.';
-const DELAYED_PICKUP_NOTICE = 'Aunque el artículo esté pagado, si está marcado para retiro posterior deberá permanecer con nosotros hasta la fecha de retiro indicada.';
+const DELAYED_PICKUP_NOTICE = 'Retiro habitual del 6 al 12 de diciembre de 2026, con un turno confirmado y el pago que corresponda.';
 window.loadAuthoritativeCatalog = loadAuthoritativeCatalog;
 window.__staticCartReady = syncStaticCartFromServer({ migrateLegacy: true });
 
@@ -761,7 +761,7 @@ function renderProductDetail(product) {
         : held ? 'RESERVADO'
         : !canBuy ? 'NO DISPONIBLE'
         : product.saleMode === 'DELAYED'
-          ? 'RETIRO 9–12 DIC.'
+          ? 'RETIRO 6–12 DIC.'
           : 'DISPONIBLE AHORA';
 
   const conditionText =
@@ -1085,18 +1085,16 @@ function renderProductDetail(product) {
             }
 
             <div>
-              <span>Retiro</span>
-              <strong>
-                ${
-                  product.saleMode === 'DELAYED'
-                    ? formatPickupWindow(
-                        product.pickupWindowStart,
-                        product.pickupWindowEnd
-                      )
-                    : 'Disponible después de confirmar el pago'
-                }
-              </strong>
+              <span>Retiro habitual</span>
+              <strong>6–12 de diciembre de 2026 · Con turno confirmado y el pago que corresponda</strong>
             </div>
+            ${product.pickupWindowStart || product.pickupWindowEnd || product.pickupAvailableDate ? `
+              <div>
+                <span>Disponibilidad original</span>
+                <strong>${escapeHtml(formatPickupWindow(
+                  product.pickupWindowStart || product.pickupAvailableDate, product.pickupWindowEnd
+                ))}</strong>
+              </div>` : ''}
           </div>`}
         </div>
 
@@ -1338,7 +1336,7 @@ function renderCartPage() {
         <div class="pickup-confirm final-sale-notice">
           <strong>${FINAL_SALE_SHORT_NOTICE}</strong>
           <span>Revisá los artículos al retirarlos. Una vez que salen de nuestro domicilio, no aceptamos cambios, devoluciones ni reembolsos.</span>
-          ${products.some((product) => product.saleMode === 'DELAYED') ? `<span>${DELAYED_PICKUP_NOTICE}</span>` : ''}
+          <span>${DELAYED_PICKUP_NOTICE}</span>
         </div>
 
         ${
@@ -1511,7 +1509,7 @@ function renderCartItem(product) {
               </div>
 
               <div>
-                <dt>Retiro</dt>
+                <dt>Disponibilidad original</dt>
                 <dd>
                   ${formatPickupWindow(
                     product.pickupWindowStart,

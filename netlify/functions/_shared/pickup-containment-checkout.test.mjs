@@ -16,8 +16,8 @@ for(const delayed of [false,true])test(`${delayed?'delayed':'immediate'} availab
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async()=>{throw new Error('No external services allowed in isolated checkout verification');};
   try{
-    for(const name of ['20261001_operational_inventory','20261002_cart_extension','20261004_order_reservation_events','20261005_pickup_notifications',
-      '20261006_notification_recipients','20261010_pickup_fulfillment_parts','20261102_pickup_blackouts','20261113_cart_pricing','20261114_item_payment_pickup','20261115_pickup_containment']){
+    for(const name of ['20261001_operational_inventory','20261002_cart_extension','20261003_buyer_groups','20261004_order_reservation_events','20261005_pickup_notifications',
+      '20261006_notification_recipients','20261009_fulfillment_batches','20261010_pickup_fulfillment_parts','20261102_pickup_blackouts','20261113_cart_pricing','20261114_item_payment_pickup','20261115_pickup_containment']){
       await db.exec(await readFile(new URL(`../../database/migrations/${name}.sql`,import.meta.url),'utf8'));
     }
     const query=(...args)=>db.query(...args);
@@ -74,7 +74,7 @@ for(const delayed of [false,true])test(`${delayed?'delayed':'immediate'} availab
     assert.equal(part.schedulingEligible,false);assert.deepEqual(part.slots,[]);assert.equal(part.appointment,null);
     const pickupResponse=await customerPickup(new Request('https://isolated.test/.netlify/functions/customer-pickup',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({orderId:result.order.id,access:result.accessToken,timingKey:part.timingKey,
-        itemIds:[productId],slotKey:delayed?'2026-12-09|08:00-09:00':'2026-11-15|10:00-11:00',expectedRevision:0})}));
+        itemIds:[productId],slotKey:delayed?'2026-12-09|08:00-09:00':'2026-12-06|10:00-11:00',expectedRevision:0})}));
     assert.equal(pickupResponse.status,503);assert.match((await pickupResponse.json()).error,/pausados/);
     assert.equal(part.writesPaused,true);
     assert.deepEqual(await snapshot(),before);

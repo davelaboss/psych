@@ -22,14 +22,27 @@ function retiroWhatsAppNumber(phone) {
 function retiroAppointmentCard(item) {
   const phone = String(item.buyerPhone || '');
   const digits = retiroWhatsAppNumber(phone);
+  const orders = item.orders || [item];
   return `<article class="retiro-appointment${item.needsReschedule ? ' needs-reschedule' : ''}">
     <strong>${adminEscape(item.slotKey.replace('|', ' · '))} · ${adminEscape(item.buyer)}</strong>
+    ${item.ownerException ? '<strong class="retiro-warning">Excepción autorizada por el propietario</strong>' : ''}
     ${item.needsReschedule ? '<strong class="retiro-warning">Necesita reprogramar</strong>' : ''}
-    <span>Pedido ${adminEscape(item.orderId)} · Items ${(item.itemNumbers || []).map(n => adminEscape(adminFormatItem(n))).join(', ')}</span>
+    ${orders.map(order => `<span>Pedido ${adminEscape(order.orderId)} · Items ${(order.itemNumbers || []).map(n => adminEscape(adminFormatItem(n))).join(', ')}</span>`).join('')}
     <span>Teléfono: ${adminEscape(phone || 'Sin teléfono registrado')}</span>
     <div class="retiro-actions">${digits ? `<a class="secondary-action" href="https://wa.me/${digits}" target="_blank" rel="noopener noreferrer">WhatsApp</a>` : ''}
-    <button class="secondary-action" type="button" data-retiro-order="${adminEscapeAttribute(item.orderId)}">Abrir pedido</button></div>
+    ${orders.map(order => `<button class="secondary-action" type="button" data-retiro-order="${adminEscapeAttribute(order.orderId)}">${orders.length === 1 ? 'Abrir pedido' : `Abrir ${adminEscape(order.orderId)}`}</button>`).join('')}</div>
   </article>`;
+}
+
+function groupRetiroAppointments(appointments) {
+  const visits = new Map();
+  for (const item of appointments) {
+    const key = item.coordinationKey || `${item.orderId}|${item.timingKey}`;
+    const visit = visits.get(key);
+    if (visit) visit.orders.push(item);
+    else visits.set(key, { ...item, orders: [item] });
+  }
+  return [...visits.values()];
 }
 
 // Split base hours at every appointment/block boundary, then combine equal adjacent ranges.
@@ -100,7 +113,7 @@ function drawRetirosCalendar(target) {
     ${'<span aria-hidden="true"></span>'.repeat(offset)}
     ${data.days.map(day => {
       const blocks = data.blocks.filter(b => b.date === day.date);
-      const appointments = data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`));
+      const appointments = groupRetiroAppointments(data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`)));
       const available = retiroDayRanges(day, blocks, appointments).some(r => !r.blocked && r.label !== 'Completo');
       const warning = appointments.some(a => a.needsReschedule);
       return `<button type="button" data-retiro-date="${day.date}" aria-pressed="${day.date === RETIROS.date}"
@@ -126,7 +139,7 @@ function drawRetirosCalendar(target) {
 function drawRetirosDay(target) {
   const day = RETIROS.data.days.find(d => d.date === RETIROS.date); if (!day) return;
   const blocks = RETIROS.data.blocks.filter(b => b.date === day.date);
-  const appointments = RETIROS.data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`));
+  const appointments = groupRetiroAppointments(RETIROS.data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`)));
   const ranges = retiroDayRanges(day, blocks, appointments);
   const entries = [
     ...ranges.map(r => ({ start: r.start, type: 2, html: `<li class="retiro-range ${r.blocked ? 'is-blocked' : ''}"><strong>${retiroTime(r.start)}–${retiroTime(r.end)}</strong> ${r.label}</li>` })),
@@ -136,7 +149,7 @@ function drawRetirosDay(target) {
     ...appointments.map(a => ({ start: retiroRange(a.slotKey)[0], type: 1, html: `<li>${retiroAppointmentCard(a)}</li>` })),
   ].sort((a, b) => a.start - b.start || a.type - b.type);
   target.querySelector('[data-retiros-day]').innerHTML = `<div class="retiro-daily-layout">
-    <section aria-label="Agenda del día"><h3>Agenda · ${day.date}</h3><p>${appointments.length} turno(s). Fuera del horario base no se ofrecen nuevos turnos.</p>
+    <section aria-label="Agenda del día"><h3>Agenda · ${day.date}</h3><p>${appointments.length} turno(s). El horario base indica la disponibilidad habitual.</p>
     <ol class="retiro-agenda">${entries.map(e => e.html).join('') || '<li>Sin horarios ni turnos para esta fecha.</li>'}</ol></section>
     <section class="retiro-block-editor"><h3>Bloquear disponibilidad</h3><p>Los turnos existentes se conservan. Revisá los compradores afectados antes de confirmar.</p>
     <form data-retiro-block-form><label>Fecha<input name="date" type="date" value="${day.date}" required></label>

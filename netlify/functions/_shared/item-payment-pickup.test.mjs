@@ -28,7 +28,7 @@ const order = (items = [item()], payments = [payment(100)]) => ({ id:`VM-SYNTHET
   status:'PAYMENT_CONFIRMED', items, payments, paymentAdjustments:[], buyer:{name:'Synthetic',phone:'000'},
   totals:{ totalPYG:items.length*100,dueNowPYG:items.reduce((n,i)=>n+i.dueNowPYG,0),futureBalancePYG:items.reduce((n,i)=>n+i.futureBalancePYG,0) } });
 const eligibility = (o, events) => itemPaymentEligibility(o,events);
-const slot = '2026-11-15|10:00-11:00';
+const slot = '2026-12-06|10:00-11:00';
 test.before(async () => {
   db = new PGlite();
   for (const name of migrations) await db.exec(await readFile(new URL(`../../database/migrations/${name}.sql`,import.meta.url),'utf8'));
@@ -36,7 +36,7 @@ test.before(async () => {
   await initializePickupControlForTests(db);
   setInventoryDatabaseClientForTests({pool:{query:(...args)=>db.query(...args),connect:async()=>({query:(...args)=>db.query(...args),release(){}})}});
 });
-test.beforeEach(t => t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-11-14T12:00:00Z')}));
+test.beforeEach(t => t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-05T12:00:00Z')}));
 test.after(async () => { setInventoryDatabaseClientForTests(undefined); await db.close(); });
 async function persist(o) {
   const session = randomUUID();
@@ -87,7 +87,7 @@ test('partially paid mixed same-time Items remain ineligible until explicitly fu
   assert.deepEqual(await snapshot(o),before);
   const again=await allocate(o,'a',100,{id:decision.id}); assert.equal(again.id,decision.id);
   await assert.rejects(allocate(o,'b',101),/excede/);
-  const upcoming=await listUpcomingPickups({client:db,now:new Date('2026-11-14T12:00:00Z')});
+  const upcoming=await listUpcomingPickups({client:db,now:new Date('2026-12-05T12:00:00Z')});
   assert.deepEqual(upcoming.find(a=>a.orderId===o.id).itemNumbers,['a']);
   assert.deepEqual(calendarAppointment({order_snapshot:o,timing_key:'IMMEDIATE',item_ids:['a']}).itemNumbers,['a']);
   await assert.rejects(book(o,['a'],{expectedRevision:0}),/retiro cambió/);
@@ -222,7 +222,7 @@ for (const delayed of [false,true]) test(`fully paid ${delayed?'mixed immediate/
   assert.ok(parts.every(p=>p.schedulingEligible&&p.handoverEligible));
   assert.ok(parts.flatMap(p=>p.itemEligibility).every(e=>e.fundingSource==='FULL_ORDER'));
   for(const part of parts){
-    const key=part.timingKey==='IMMEDIATE'?'2026-11-20|08:00-09:00':'2026-12-09|08:00-09:00';
+    const key=part.timingKey==='IMMEDIATE'?'2026-12-07|08:00-09:00':'2026-12-09|08:00-09:00';
     await changePickup({orderId:o.id,timingKey:part.timingKey,slotKey:key,actor:'CUSTOMER',itemIds:part.itemIds,expectedRevision:0},{...isolated,slotKeys:()=>[key]});
   }
   const appointments=(await db.query('SELECT * FROM pickup_appointments WHERE order_id=$1 ORDER BY timing_key',[o.id])).rows;
@@ -294,7 +294,7 @@ test('late final confirmation unlocks a mixed order from current SQL; a later vo
   const paid={...o,payments:[payment(125),payment(75,{id:'final'})]};
   await db.query('UPDATE checkout_attempts SET order_snapshot=$2 WHERE order_id=$1',[o.id,JSON.stringify(paid)]);
   const parts=await pickupFulfillments(o);assert.ok(parts.every(p=>p.schedulingEligible&&p.handoverEligible));
-  const key='2026-11-19|08:00-09:00';
+  const key='2026-12-07|08:00-09:00';
   await changePickup({orderId:o.id,timingKey:'IMMEDIATE',slotKey:key,actor:'ADMIN',itemIds:['late-a']},{...isolated,slotKeys:()=>[key]});
   const appointments=(await db.query('SELECT * FROM pickup_appointments WHERE order_id=$1',[o.id])).rows;
   const voided={...paid,payments:paid.payments.map(p=>p.id==='final'?{...p,voidedAt:2}:p)};

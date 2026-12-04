@@ -19,7 +19,7 @@ test('customer portal renders and schedules each fulfillment timing independentl
 });
 
 test('customer and admin pickup endpoints preserve their existing authorization boundaries', () => {
-  assert.match(customerPickup, /getAuthorizedOrder\(orderId, access\)/);
+  assert.match(customerPickup, /getAuthorizedOrder\(orderId, access, \{ readOnly: true \}\)/);
   assert.match(customerPickup, /fulfillments: await pickupFulfillments\(order\)/);
   assert.match(customerPickup, /changePickup\(\{ orderId, timingKey, slotKey, actor: 'CUSTOMER'/);
   assert.match(adminPickup, /adminAuthorized\(request\)/);

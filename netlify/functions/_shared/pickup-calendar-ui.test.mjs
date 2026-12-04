@@ -82,6 +82,7 @@ for (const mobile of [false, true]) test(`Retiros ${mobile ? 'mobile' : 'desktop
     ADMIN_STATE.token = 'synthetic-owner'; ADMIN_STATE.activeTab = 'orders'; ADMIN_STATE.orders = orders;
     ADMIN_STATE.stats = { review: 0, awaitingPayment: 0, totalProducts: 0 }; renderAdminShell();
   }, orders);
+  await page.locator('[data-admin-tab="orders"].active').waitFor();
   assert.deepEqual(await page.locator('[data-admin-tab].active').evaluateAll(buttons => buttons.map(b => b.dataset.adminTab)), ['orders']);
   await page.locator('[data-admin-tab="retiros"]').click();
   await page.locator('[data-retiro-date="2026-11-01"]').waitFor();

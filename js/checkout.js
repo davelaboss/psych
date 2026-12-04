@@ -176,7 +176,7 @@ function renderCheckoutSummary(items, totals) {
       </div>`;
   }).join('');
   const pickupRows = Array.from(pickupGroups.values()).map(({ product, labels }) => `
-    <p><strong>Retiro · ${escapeHtml(labels.join(', '))}</strong><br>
+    <p><strong>Disponibilidad original · ${escapeHtml(labels.join(', '))}</strong><br>
       ${escapeHtml(formatPickupWindow(product.pickupWindowStart, product.pickupWindowEnd))}${product.pickupAvailableDate && product.pickupAvailableDate !== product.pickupWindowStart ? ` · Desde ${escapeHtml(product.pickupAvailableDate)}` : ''}
     </p>`).join('');
 
@@ -190,6 +190,7 @@ function renderCheckoutSummary(items, totals) {
     </dl>
     <div class="checkout-items">${itemRows}</div>
     <div class="checkout-shared-terms">
+      <p><strong>Retiro habitual del 6 al 12 de diciembre de 2026</strong><br>Se requiere un turno confirmado y el pago que corresponda.</p>
       ${totals.future > 0 ? `<p><strong>Pago final del saldo pendiente</strong><br>${DELAYED_FINAL_PAYMENT_WINDOW}</p>` : ''}
       ${pickupRows}
     </div>`;
@@ -886,7 +887,7 @@ function displayOrder(
                         : ''
                     }
 
-                    <span>Retiro: ${escapeHtml(formatPickupWindow(
+                    <span>Disponibilidad original: ${escapeHtml(formatPickupWindow(
                       item.pickupWindowStart,
                       item.pickupWindowEnd
                     ))}</span>
@@ -1077,7 +1078,7 @@ function displayOrder(
 
       <div class="pickup-policy-reminder order-policy-reminder">
         <strong>Recordatorio: Revisá los artículos al retirarlos. Una vez retirados, la venta es final. Retiro únicamente.</strong>
-        ${order.items.some((item) => item.saleMode === 'DELAYED') ? `<span>${DELAYED_PICKUP_NOTICE}</span>` : ''}
+        <span>${DELAYED_PICKUP_NOTICE}</span>
       </div>
 
       ${customerCancellationEligible ? `
@@ -1165,18 +1166,20 @@ async function setupPickupScheduler(order, access) {
     if (!response.ok) throw new Error(data.error || 'No se pudieron cargar los horarios.');
     target.innerHTML = `<h2>Retiro</h2>
       <p>Hora de Paraguay. Nuevos turnos de una hora.</p>
-      <p>Para agendar cada artículo inmediato, Admin debe confirmar el pago total. Para un artículo de retiro posterior, debe confirmar la seña acordada; el saldo se paga antes de retirarlo. Cuando Admin confirma el pago total acordado y verificado del pedido, todos sus artículos quedan habilitados. Subir un comprobante no habilita el agendamiento.</p>
+      ${data.normalWindow ? `<p>Disponibilidad habitual de los artículos pendientes: ${escapeHtml(formatPickupWindow(data.normalWindow.startDate, data.normalWindow.endDate))}. El retiro requiere un turno confirmado y el pago que corresponda.</p>` : ''}
+      <p>Para agendar cada artículo inmediato, Admin debe confirmar el pago total. Para un artículo de retiro posterior, debe confirmar la seña acordada; el saldo se paga antes de retirarlo. El pago total acordado y verificado satisface el requisito de pago de los artículos pendientes. Subir un comprobante no habilita el agendamiento.</p>
+      ${customerCoordinatedPickupMarkup(data.coordinated)}
       <div class="pickup-fulfillment-list">
         ${(data.fulfillments || []).map((part, index) => {
           const appointment = part.appointment?.status === 'SCHEDULED' ? part.appointment : null;
           const current = appointment?.slotKey ? appointment.slotKey.replace('|', ' · ') : '';
           const formId = `pickup-scheduler-form-${index}`;
           return `<section class="pickup-fulfillment-card">
-            <h3>${escapeHtml(part.timingLabel)}</h3>
+            <h3>Disponibilidad original: ${escapeHtml(part.timingLabel)}</h3>
             <p>Artículos: ${(part.items || []).map(item => escapeHtml(orderItemLabel(item))).join(', ')}</p>
             ${appointment ? `<p><strong>Horario confirmado:</strong> ${escapeHtml(current)}</p>` : ''}
             ${appointment ? `<p>Artículos agendados: ${(part.items || []).filter(item => appointment.itemIds == null || appointment.itemIds.includes(item.productId)).map(item => escapeHtml(orderItemLabel(item))).join(', ')}. El horario existente se conserva.</p>` : ''}
-            <ul>${(part.itemEligibility || []).map(item => `<li>${escapeHtml(orderItemLabel(part.items.find(i => i.productId === item.productId)))}: ${item.schedulingEligible ? item.fundingSource === 'FULL_ORDER' ? 'Pago total del pedido confirmado' : 'Pago requerido confirmado' : item.reviewRequired || item.reason === 'ITEM_ALLOCATION_REQUIRED' ? 'Pendiente de revisión o asignación del pago por Admin' : 'Pendiente de confirmación del pago requerido por Admin'}</li>`).join('')}</ul>
+            <ul>${(part.itemEligibility || []).map(item => `<li>${escapeHtml(orderItemLabel(part.items.find(i => i.productId === item.productId)))}: ${item.delivered ? 'Ya entregado' : item.schedulingEligible ? item.fundingSource === 'FULL_ORDER' ? 'Pago total del pedido confirmado' : 'Pago requerido confirmado' : item.reviewRequired || item.reason === 'ITEM_ALLOCATION_REQUIRED' ? 'Pendiente de revisión o asignación del pago por Admin' : 'Pendiente de confirmación del pago requerido por Admin'}</li>`).join('')}</ul>
             ${part.writesPaused ? '<p role="status">Los cambios de retiros están pausados temporalmente. Tu pedido y horario existente se conservan.</p>' : part.schedulingEligible ? `<form id="${formId}" data-pickup-timing-key="${escapeHtml(part.timingKey)}">
               <fieldset><legend>Artículos para este retiro</legend>${(part.items || []).filter(item => (part.schedulableItemIds || []).includes(item.productId)).map(item => `<label><input type="checkbox" name="itemIds" value="${escapeHtml(item.productId)}"${!appointment || appointment.itemIds == null || appointment.itemIds.includes(item.productId) ? ' checked' : ''}> ${escapeHtml(orderItemLabel(item))}</label>`).join('')}</fieldset>
               <label>${appointment ? 'Cambiar horario' : 'Elegí un horario'}
@@ -1188,10 +1191,14 @@ async function setupPickupScheduler(order, access) {
               </label>
               <button class="primary-action" type="submit">${appointment ? 'Cambiar retiro' : 'Agendar retiro'}</button>
               <p class="form-error" role="alert" hidden></p>
-            </form>` : `<p>${part.status === 'CANCELLED' ? 'Pedido cancelado.' : 'No hay artículos habilitados para un nuevo retiro. Revisá la confirmación del pago y si la reserva sigue activa.'}</p>`}
+            </form>` : `<p>${part.status === 'CANCELLED' ? 'Pedido cancelado.' :
+              part.itemEligibility?.length && part.itemEligibility.every(item => item.delivered) ? 'Todos los artículos de este grupo ya fueron entregados.' :
+                part.itemIds?.length && data.coordinated?.appointments?.length ? 'Consultá los retiros coordinados arriba.' :
+                  'No hay artículos habilitados para un nuevo retiro. Revisá la confirmación del pago y si la reserva sigue activa.'}</p>`}
           </section>`;
         }).join('')}
       </div>`;
+    bindCustomerCoordinatedPickup(target, data.coordinated, order, access);
     target.querySelectorAll('[data-pickup-timing-key]').forEach(form => {
       form.addEventListener('submit', async event => {
         event.preventDefault();
@@ -1222,6 +1229,54 @@ async function setupPickupScheduler(order, access) {
   } catch (error) {
     target.innerHTML = `<h2>Retiro</h2><p>${escapeHtml(error instanceof TypeError || error instanceof SyntaxError ? 'No se pudieron cargar los horarios. Intenta de nuevo.' : error.message)}</p>`;
   }
+}
+
+function customerCoordinatedPickupMarkup(coordinated) {
+  if (!coordinated) return '';
+  const { appointments, option } = coordinated;
+  const slots = option?.slots.filter(slot => slot.remaining > 0 || slot.selected) || [];
+  return `${appointments.map(appointment => `<section class="pickup-fulfillment-card">
+    <h3>Retiro coordinado</h3>
+    <p><strong>Horario confirmado:</strong> ${escapeHtml(appointment.slotKey.replace('|', ' · '))}</p>
+    <p>Artículos: ${appointment.items.map(item => escapeHtml(orderItemLabel(item))).join(', ')}</p>
+    ${appointment.ownerException ? '<p><strong>Excepción de horario autorizada por el propietario.</strong></p>' : ''}
+    ${appointment.ownerManaged ? '<p>Contactá a Admin si necesitás cambiar este retiro.</p>' : ''}
+    </section>`).join('')}
+    ${slots.length ? `<section class="pickup-fulfillment-card"><h3>Retirar juntos los artículos pendientes</h3>
+      <form data-customer-coordinated-pickup><label>Horario<select name="slotKey" required>
+        <option value="">Seleccioná fecha y horario</option>${slots.map(slot =>
+        `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))} · ${slot.remaining} lugar(es)</option>`).join('')}
+      </select></label><button class="primary-action" type="submit">${option.appointment ? 'Cambiar retiro conjunto' : 'Agendar retiro conjunto'}</button>
+      <p class="form-error" role="alert" hidden></p></form></section>` : ''}`;
+}
+
+function bindCustomerCoordinatedPickup(target, coordinated, order, access) {
+  const form = target.querySelector('[data-customer-coordinated-pickup]');
+  if (!form || !coordinated?.option) return;
+  const { appointment, revisions } = coordinated.option;
+  let newId;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    const error = form.querySelector('.form-error');
+    if (button.disabled) return;
+    button.disabled = true;
+    error.hidden = true;
+    try {
+      const response = await fetch('/api/orders/pickup', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'coordinate', orderId: order.id, access, revisions,
+          id: appointment ? appointment.timingKey.split(':')[1] : (newId ??= crypto.randomUUID()),
+          slotKey: new FormData(form).get('slotKey') }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No se pudo agendar el retiro.');
+      await setupPickupScheduler(order, access);
+    } catch (problem) {
+      error.textContent = problem instanceof TypeError || problem instanceof SyntaxError ?
+        'No se pudo agendar el retiro. Intenta de nuevo.' : problem.message;
+      error.hidden = false;
+      button.disabled = false;
+    }
+  });
 }
 
 

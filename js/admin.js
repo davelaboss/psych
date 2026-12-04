@@ -6161,29 +6161,34 @@ async function loadUpcomingPickups() {
   if (!target) return;
   try {
     const data = await adminFetch('/api/admin/pickup');
-    target.innerHTML = `<h2>Próximos retiros</h2>${data.upcoming.length ? data.upcoming.map(retiroAppointmentCard).join('') : '<p>No hay retiros próximos.</p>'}`;
+    target.innerHTML = `<h2>Próximos retiros</h2>${data.upcoming.length ? groupRetiroAppointments(data.upcoming).map(retiroAppointmentCard).join('') : '<p>No hay retiros próximos.</p>'}`;
     bindRetirosOrders(target);
   } catch (error) { target.innerHTML = `<h2>Próximos retiros</h2><p>${adminEscape(error.message)}</p>`; }
 }
 
-async function setupAdminPickup(order) {
+async function setupAdminPickup(order, notice = '') {
   const target = document.getElementById('admin-pickup-editor');
   if (!target) return;
   try {
     const data = await adminFetch(`/api/admin/pickup?id=${encodeURIComponent(order.id)}`);
-    target.innerHTML = `<h3>5. Retiros</h3><p>Hora de Paraguay. Nuevos turnos de una hora.</p><div class="admin-pickup-parts">
+    target.innerHTML = `<h3>5. Retiros</h3><p>Hora de Paraguay. Nuevos turnos de una hora en el agendamiento habitual.</p>
+      ${data.normalWindow ? `<p>Disponibilidad habitual de los artículos pendientes: ${adminEscape(data.normalWindow.startDate)} a ${adminEscape(data.normalWindow.endDate)}.</p>` : ''}
+      ${notice ? `<p role="status">${adminEscape(notice)}</p>` : ''}
+      ${data.editor ? ownerPickupEditorMarkup(data.editor) : ''}<div class="admin-pickup-parts">
       <p>Agendar no confirma pagos, modifica saldos ni autoriza una entrega anticipada. David y María deben verificar las obligaciones de pago antes de entregar los artículos.</p>
       ${(data.fulfillments || []).map(part => {
         const appointment = part.appointment?.status === 'SCHEDULED' ? part.appointment : null;
         return `<article class="admin-pickup-part" data-admin-pickup-part="${adminEscapeAttribute(part.timingKey)}">
-          <h4>${adminEscape(part.timingLabel)}</h4>
+          <h4>Disponibilidad original: ${adminEscape(part.timingLabel)}</h4>
           <p>Artículos: ${(part.items || []).map(item => adminEscape(adminFormatItem(item.itemNumber))).join(', ')}</p>
           ${appointment ? `<p><strong>Agendado:</strong> ${adminEscape(appointment.slotKey.replace('|', ' · '))}</p>` : '<p>Sin horario agendado.</p>'}
           ${appointment ? `<p>Items agendados: ${(part.items || []).filter(item => appointment.itemIds == null || appointment.itemIds.includes(item.productId)).map(item => adminEscape(adminFormatItem(item.itemNumber))).join(', ')}. El turno existente se conserva.</p>` : ''}
           ${part.writesPaused ? '<p role="status">Cambios de retiros y decisiones por artículo pausados. Los registros existentes se conservan.</p>' : ''}
-          <p>Inmediatos: pago total confirmado. Posteriores: seña acordada confirmada y saldo antes del retiro. Si Admin confirma el total acordado del pedido sin ambigüedades, todos sus artículos quedan habilitados sin asignaciones separadas. Subir un comprobante no habilita el agendamiento.</p>
-          <ul>${(part.itemEligibility || []).map(item => `<li>${adminEscape(adminFormatItem(part.items.find(i => i.productId === item.productId)?.itemNumber))}: ${item.schedulingEligible ? 'Habilitado' : 'Pendiente de pago, asignación o revisión'} · ${item.fundingSource === 'FULL_ORDER' ? 'Cubierto por pago total del pedido' : 'Asignado'} ${adminMoney(item.fundedPYG)} · Requerido ${item.requiredPYG == null ? 'Revisar acuerdo' : adminMoney(item.requiredPYG)}</li>`).join('')}</ul>
-          ${part.schedulingEligible ? '<p><strong>Pago requerido confirmado para los artículos habilitados.</strong></p>' : '<p>Agendamiento no disponible: revisá los pagos por artículo y si la reserva sigue activa.</p>'}
+          <p>Inmediatos: pago total confirmado. Posteriores: seña acordada confirmada y saldo antes del retiro. Si Admin confirma el total acordado del pedido sin ambigüedades, se cumple el requisito de pago para los artículos pendientes sin asignaciones separadas. Subir un comprobante no habilita el agendamiento.</p>
+          <ul>${(part.itemEligibility || []).map(item => `<li>${adminEscape(adminFormatItem(part.items.find(i => i.productId === item.productId)?.itemNumber))}: ${item.delivered ? 'Ya entregado' : item.schedulingEligible ? 'Pago requerido confirmado' : 'Pendiente de pago, asignación o revisión'} · ${item.fundingSource === 'FULL_ORDER' ? 'Cubierto por pago total del pedido' : 'Asignado'} ${adminMoney(item.fundedPYG)} · Requerido ${item.requiredPYG == null ? 'Revisar acuerdo' : adminMoney(item.requiredPYG)}</li>`).join('')}</ul>
+          ${part.schedulingEligible ? '<p><strong>Pago requerido confirmado para los artículos habilitados.</strong></p>' :
+            part.itemEligibility?.length && part.itemEligibility.every(item => item.delivered) ? '<p>Todos los artículos de este grupo ya fueron entregados.</p>' :
+              '<p>Sin agendamiento habitual para estos artículos. Revisá los pagos y la reserva.</p>'}
           ${!part.writesPaused && part.schedulingEligible && part.slots.length ? `<form data-admin-pickup-form>
             <fieldset><legend>Artículos para este retiro</legend>${(part.items || []).filter(item => (part.schedulableItemIds || []).includes(item.productId)).map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${!appointment || appointment.itemIds == null || appointment.itemIds.includes(item.productId) ? ' checked' : ''}> ${adminEscape(adminFormatItem(item.itemNumber))}</label>`).join('')}</fieldset>
             <label>Horario <select name="slotKey" required><option value="">Seleccioná fecha y horario</option>
@@ -6197,6 +6202,7 @@ async function setupAdminPickup(order) {
       }).join('')}</div>`;
     target.insertAdjacentHTML('beforeend', adminItemPaymentEditor(order, data.decisions || [], (data.fulfillments || []).some(part => part.writesPaused)));
     bindAdminItemPaymentEditor(target, order);
+    if (data.editor) bindOwnerPickupEditor(target, order, data.editor);
     target.querySelectorAll('[data-admin-pickup-part]').forEach(partElement => {
       const timingKey = partElement.dataset.adminPickupPart;
       let saving = false;
@@ -6226,6 +6232,108 @@ async function setupAdminPickup(order) {
       partElement.querySelector('[data-admin-cancel-pickup]')?.addEventListener('click', () => save(null));
     });
   } catch (error) { target.innerHTML = `<h3>5. Retiros</h3><p>${adminEscape(error.message)}</p>`; }
+}
+
+function ownerPickupEditorMarkup(editor) {
+  if (editor.writesPaused) return '<p role="status">Los cambios de retiros están pausados.</p>';
+  const [current] = editor.orders;
+  if (!current?.items.length) return '';
+  const visits = current.appointments.filter(appointment => typeof appointment.ownerManaged === 'boolean');
+  return `<section class="admin-pickup-part">
+    <h4>Coordinar retiro como propietario</h4>
+    <p>Elegí los artículos y el horario. Podés incluir otros pedidos del mismo comprador. Si un artículo ya tiene un turno, pasa al turno que guardes aquí.</p>
+    <form data-owner-pickup-form>
+      <label>Retiro <select name="visit"><option value="">Nuevo retiro coordinado</option>${visits.map(appointment => `<option value="${adminEscapeAttribute(appointment.timingKey)}">${adminEscape(appointment.slotKey.replace('|', ' · '))}${appointment.ownerException ? ' · Excepción autorizada por el propietario' : ''}</option>`).join('')}</select></label>
+      ${editor.orders.map(candidate => `<fieldset data-owner-pickup-order="${adminEscapeAttribute(candidate.orderId)}">
+        <legend>Pedido ${adminEscape(candidate.orderId)}</legend>
+        ${candidate.items.map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${candidate === current && !item.delivered ? ' checked' : ''}>
+          ${adminEscape(adminFormatItem(item.itemNumber))} · ${adminEscape(item.title || '')}${item.quantity > 1 ? ` × ${item.quantity}` : ''}
+          · Disponibilidad original ${item.originalStart || item.originalEnd ? adminEscape([item.originalStart, item.originalEnd].filter(Boolean).join(' a ')) : item.saleMode === 'DELAYED' ? 'Retiro posterior' : 'Retiro inmediato'}
+          · ${item.delivered ? 'Ya entregado · Solo para excepciones del propietario' : `Horario habitual ${adminEscape(item.window.startDate)} a ${adminEscape(item.window.endDate)}`}</label>`).join('')}
+      </fieldset>`).join('')}
+      <p data-owner-pickup-reference aria-live="polite"></p>
+      <div class="retiro-time-fields"><label>Fecha<input type="date" name="date" required></label>
+        <label>Inicio<input type="time" name="start" value="08:00" required></label>
+        <label>Fin<input type="time" name="end" value="09:00" required></label></div>
+      <p>Los horarios fuera de las reglas habituales se guardan como excepciones del propietario. Para finalizar a medianoche, elegí 00:00.</p>
+      <button type="submit" class="primary-action">Guardar retiro</button>
+      <button type="button" class="secondary-action" data-owner-pickup-cancel hidden>Cancelar retiro coordinado</button>
+      <p class="form-error" data-owner-pickup-error role="alert" hidden></p>
+    </form></section>`;
+}
+
+function bindOwnerPickupEditor(target, order, editor) {
+  const form = target.querySelector('[data-owner-pickup-form]');
+  if (!form) return;
+  const visit = form.elements.namedItem('visit');
+  const date = form.elements.namedItem('date');
+  const start = form.elements.namedItem('start');
+  const end = form.elements.namedItem('end');
+  const cancel = form.querySelector('[data-owner-pickup-cancel]');
+  const error = form.querySelector('[data-owner-pickup-error]');
+  const reference = form.querySelector('[data-owner-pickup-reference]');
+  const groups = [...form.querySelectorAll('[data-owner-pickup-order]')];
+  const setItems = (group, candidate, appointment) => {
+    for (const input of group.querySelectorAll('input')) {
+      input.checked = visit.value ? Boolean(appointment?.itemIds.includes(input.value)) :
+        candidate.orderId === order.id && !candidate.items.find(item => item.productId === input.value)?.delivered;
+    }
+  };
+  const selections = () => groups.map(group => ({ orderId: group.dataset.ownerPickupOrder,
+    itemIds: [...group.querySelectorAll('input:checked')].map(input => input.value) })).filter(selection => selection.itemIds.length);
+  const showReference = (prefill = false) => {
+    const items = selections().flatMap(selection => editor.orders.find(candidate => candidate.orderId === selection.orderId)
+      .items.filter(item => selection.itemIds.includes(item.productId)));
+    const { startDate: first, endDate: last } = items.find(item => !item.delivered)?.window || {};
+    reference.textContent = first ? `Fecha habitual para los artículos pendientes seleccionados: ${first} a ${last}.` :
+      items.length ? 'Los artículos entregados requieren una excepción del propietario.' : 'Seleccioná al menos un artículo.';
+    if (first && prefill && !visit.value) {
+      const today = retirosToday();
+      date.value = first > today ? first : today <= last ? today : '';
+    }
+  };
+  const initialize = () => {
+    let slot = '';
+    groups.forEach((group, index) => {
+      const candidate = editor.orders[index];
+      const appointment = candidate.appointments.find(item => item.timingKey === visit.value);
+      if (appointment) slot = appointment.slotKey;
+      setItems(group, candidate, appointment);
+    });
+    const [day, time] = slot.split('|');
+    const [from, to] = time?.split('-') ?? [];
+    date.value = day || '';
+    start.value = from || '08:00';
+    end.value = to === '24:00' ? '00:00' : to || '09:00';
+    cancel.hidden = !visit.value;
+    showReference(true);
+  };
+  let requestId;
+  const save = async cancelling => {
+    const controls = [...form.querySelectorAll('input, select, button')];
+    if (controls[0].disabled) return;
+    const body = { orderId: order.id, action: 'coordinate',
+      id: visit.value ? visit.value.split(':')[1] : (requestId ??= crypto.randomUUID()),
+      slotKey: cancelling ? null : `${date.value}|${start.value}-${end.value === '00:00' ? '24:00' : end.value}`,
+      selections: selections(), revisions: Object.fromEntries(editor.orders.map(candidate => [candidate.orderId, candidate.revisions])) };
+    controls.forEach(control => { control.disabled = true; });
+    error.hidden = true;
+    try {
+      const result = await adminFetch('/api/admin/pickup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      await setupAdminPickup(order, cancelling ? 'Retiro cancelado.' : result.coordinated?.ownerException ?
+        'Retiro guardado como excepción autorizada por el propietario.' : 'Retiro coordinado guardado.');
+      await loadUpcomingPickups();
+    } catch (problem) {
+      error.textContent = problem.message;
+      error.hidden = false;
+    } finally { controls.forEach(control => { control.disabled = false; }); }
+  };
+  visit.addEventListener('change', initialize);
+  groups.forEach(group => group.addEventListener('change', () => showReference(!date.value)));
+  form.addEventListener('submit', event => { event.preventDefault(); void save(false); });
+  cancel.addEventListener('click', () => { if (window.confirm('¿Cancelar este retiro para todos los pedidos incluidos?')) void save(true); });
+  if (visit.options.length === 2) visit.selectedIndex = 1;
+  initialize();
 }
 
 

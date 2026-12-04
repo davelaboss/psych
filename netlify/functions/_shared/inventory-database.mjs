@@ -353,7 +353,8 @@ async function reclaimExpiredOrderLocked(client, locked, timestamp) {
   // An independently renewed reservation must not resurrect an appointment
   // whose expired hold already stopped consuming pickup capacity.
   await client.query(`UPDATE pickup_appointments SET status='CANCELLED',slot_key=NULL,
-    revision=revision+1,updated_at=clock_timestamp() WHERE order_id=$1 AND status='SCHEDULED'`, [row.order_id]);
+    revision=revision+1,updated_at=clock_timestamp() WHERE order_id=$1 AND status='SCHEDULED'
+    AND NOT (changed_by='ADMIN' AND timing_key LIKE 'COORDINATED:%')`, [row.order_id]);
   const snapshot = {
     ...current,
     status: 'AWAITING_INITIAL_PAYMENT',

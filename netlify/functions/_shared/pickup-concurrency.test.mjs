@@ -11,6 +11,8 @@ import { setInventoryDatabaseClientForTests } from './inventory-database.mjs';
 import { drainSellerNotifications } from './seller-notifications.mjs';
 import { changePickupBlackout } from './pickup-calendar.mjs';
 import { appendItemPaymentDecision } from './item-payment-decisions.mjs';
+import { changeCoordinatedPickup } from './coordinated-pickup.mjs';
+import { FULFILLMENT_LOCK } from './fulfillment-batches-core.mjs';
 
 // Optional real PostgreSQL coverage for row blocking and independent workers.
 // Run with PICKUP_TEST_DATABASE_URL pointing to an expendable local database
@@ -20,7 +22,7 @@ let pool, control, schema;
 const originalFetch = globalThis.fetch;
 const envKeys = ['SELLER_NOTIFICATION_TO', 'SELLER_NOTIFICATION_FROM', 'RESEND_API_KEY'];
 const originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-const day = '2026-11-02';
+const day = '2026-12-07';
 const hourly = `${day}|08:00-09:00`;
 const legacy = `${day}|08:00-12:00`;
 
@@ -51,7 +53,24 @@ test.beforeEach(async () => {
 });
 
 // Keep every independent-worker scenario valid after the calendar's actual dates pass.
-test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-01T12:00:00Z') }));
+test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-05T12:00:00Z') }));
+
+test('an in-progress handover prompts a booking retry and leaves appointments untouched', { skip: !connectionString }, async () => {
+  const buyer = await fixture();
+  const handover = await pool.connect();
+  try {
+    await handover.query('BEGIN');
+    await handover.query('SELECT pg_advisory_xact_lock($1)', [FULFILLMENT_LOCK]);
+    await assert.rejects(change(buyer, hourly), { status: 409, message: /entrega/ });
+    assert.equal((await pool.query('SELECT * FROM pickup_appointments')).rowCount, 0);
+    assert.equal((await notices()).length, 0);
+  } finally {
+    await handover.query('ROLLBACK');
+    handover.release();
+  }
+  await change(buyer, hourly);
+  assert.equal((await pool.query('SELECT * FROM pickup_appointments')).rowCount, 1);
+});
 
 test('blackout commits while a booking waits for its date lock; booking is rejected', { skip: !connectionString }, async () => {
   const buyer = await fixture();
@@ -189,6 +208,20 @@ test('simultaneous retries of one appointment produce one revision and exactly t
   assert.equal((await notices()).length, 2);
 });
 
+test('independent owner edits cannot move the same Item into two coordinated visits', { skip: !connectionString }, async () => {
+  const orderId = await fixture(hourly);
+  const request = { actor: 'ADMIN', orderId, selections: [{ orderId, itemIds: ['synthetic'] }],
+    revisions: { [orderId]: { IMMEDIATE: 1 } } };
+  const attempts = await Promise.allSettled(['2026-12-13|06:15-06:35', '2026-12-14|07:15-07:35'].map(slotKey =>
+    changeCoordinatedPickup({ ...request, id: randomUUID(), slotKey })));
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(attempts.find(result => result.status === 'rejected').reason.status, 409);
+  const { rows } = await pool.query('SELECT status,revision,slot_key FROM pickup_appointments WHERE order_id=$1 ORDER BY status', [orderId]);
+  assert.deepEqual(rows.map(row => [row.status, row.revision]), [['CANCELLED', 2], ['SCHEDULED', 1]]);
+  assert.match(rows[1].slot_key, /OWNER_EXCEPTION$/);
+  assert.equal((await notices()).length, 2);
+});
+
 test('independent allocation requests cannot spend the same confirmed payment twice', { skip: !connectionString }, async () => {
   const id = await fixture();
   const stored = (await pool.query('SELECT order_snapshot FROM checkout_attempts WHERE order_id=$1',[id])).rows[0].order_snapshot;
@@ -203,7 +236,7 @@ test('independent allocation requests cannot spend the same confirmed payment tw
 });
 
 test('opposite date moves commit without deadlocks and preserve both appointments', { skip: !connectionString }, async () => {
-  const next = '2026-11-03|08:00-09:00';
+  const next = '2026-12-08|08:00-09:00';
   const [first, second] = await Promise.all([fixture(hourly), fixture(next)]);
   const results = await Promise.all([change(first, next), change(second, hourly)]);
   assert.deepEqual(results.map(a => a.slotKey), [next, hourly]);

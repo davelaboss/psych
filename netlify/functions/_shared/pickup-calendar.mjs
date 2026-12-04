@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { database, inventoryTransaction } from './inventory-database.mjs';
 import { PICKUP_RULES } from './commerce.mjs';
 import { orderFulfillmentPart } from './order-fulfillments.mjs';
+import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime } from './pickup-appointment.mjs';
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -33,11 +34,15 @@ const blockSelect = `SELECT id,to_char(pickup_date,'YYYY-MM-DD') AS day,
 
 export function calendarAppointment(row) {
   const part = orderFulfillmentPart(row.order_snapshot, row.timing_key);
-  return { slotKey: row.slot_key, orderId: row.order_id, timingKey: row.timing_key, revision: row.revision,
+  const coordinated = isCoordinatedPickup(row.timing_key);
+  const ownerException = isPickupException(row.slot_key);
+  const items = coordinated ? appointmentItems(row.order_snapshot, row.timing_key, row.item_ids) :
+    (part?.items || row.order_snapshot.items || []).filter(item => row.item_ids == null || row.item_ids.includes(item.productId));
+  return { slotKey: pickupTime(row.slot_key), orderId: row.order_id, timingKey: row.timing_key, revision: row.revision,
     buyer: row.order_snapshot.buyer?.name || '', buyerPhone: row.order_snapshot.buyer?.phone || '',
-    itemNumbers: (part?.items || row.order_snapshot.items || [])
-      .filter(item => row.item_ids == null || row.item_ids.includes(item.productId)).map(item => item.itemNumber),
-    needsReschedule: Boolean(row.needs_reschedule) };
+    itemNumbers: items.map(item => item.itemNumber),
+    ...(coordinated ? { coordinationKey: row.timing_key, ownerException } : {}),
+    needsReschedule: Boolean(row.needs_reschedule) && !ownerException };
 }
 // Match PR #69's activeOrderSql at a9667ee without importing its payment policy.
 // This filters operational views only; historical orders/appointments stay untouched.
@@ -52,7 +57,7 @@ const appointmentSelect = `SELECT a.*,c.order_snapshot,c.committed_at,c.expires_
     AND b.start_time<split_part(split_part(a.slot_key,'|',2),'-',2)::time
     AND b.end_time>split_part(split_part(a.slot_key,'|',2),'-',1)::time) AS needs_reschedule
   FROM pickup_appointments a JOIN checkout_attempts c ON c.order_id=a.order_id
-  WHERE a.status='SCHEDULED' AND ${activeOrderSql}`;
+  WHERE a.status='SCHEDULED' AND (a.timing_key LIKE 'COORDINATED:%' AND a.changed_by='ADMIN' OR (${activeOrderSql}))`;
 
 export async function readScheduledPickupRows(client, start, end) {
   const { rows } = await client.query(`${appointmentSelect} AND split_part(a.slot_key,'|',1)>=$1
@@ -65,13 +70,14 @@ export async function readPickupCalendar(month, client = database().pool) {
   const start = `${month}-01`;
   const next = new Date(`${start}T12:00:00Z`); next.setUTCMonth(next.getUTCMonth() + 1);
   const end = next.toISOString().slice(0, 10);
+  const { startDate, endDate } = PICKUP_RULES.normalPickup;
   // One snapshot: counts, warnings and reasons correspond to the same committed state.
   return withPickupReadSnapshot(client, async tx => {
     const blocks = (await tx.query(`${blockSelect} WHERE pickup_date>=$1::date AND pickup_date<$2::date ORDER BY pickup_date,start_time,id`, [start, end])).rows.map(blockJson);
     const appointments = (await readScheduledPickupRows(tx, start, end)).map(calendarAppointment);
     const days = [];
     for (let day = start; day < end;) {
-      days.push({ date: day, ranges: pickupBaseRanges(day) });
+      days.push({ date: day, ranges: day >= startDate && day <= endDate ? pickupBaseRanges(day) : [] });
       day = new Date(Date.parse(`${day}T12:00:00Z`) + 86400000).toISOString().slice(0, 10);
     }
     return { month, timezone: PICKUP_RULES.timezone, days, blocks, appointments };

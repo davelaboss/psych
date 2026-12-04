@@ -71,8 +71,8 @@ test.before(async () => {
   control = new pg.Pool({ connectionString }); schema = `pickup_containment_${randomUUID().replaceAll('-', '')}`;
   await control.query(`CREATE SCHEMA ${schema}`);
   pool = new pg.Pool({ connectionString, max: 12, options: `-c search_path=${schema}` });
-  for (const name of ['20261001_operational_inventory', '20261005_pickup_notifications', '20261006_notification_recipients',
-    '20261010_pickup_fulfillment_parts', '20261102_pickup_blackouts', '20261114_item_payment_pickup']) {
+  for (const name of ['20261001_operational_inventory', '20261003_buyer_groups', '20261005_pickup_notifications', '20261006_notification_recipients',
+    '20261009_fulfillment_batches', '20261010_pickup_fulfillment_parts', '20261102_pickup_blackouts', '20261114_item_payment_pickup']) {
     await pool.query(await readFile(new URL(`../../database/migrations/${name}.sql`, import.meta.url), 'utf8'));
   }
   legacyOrder = await fixture(true);

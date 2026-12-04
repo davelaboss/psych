@@ -288,7 +288,7 @@ for (const delayed of [false, true]) for (const actor of ['CUSTOMER', 'ADMIN']) 
 
 test('expired and cancelled unpaid orders cannot book or retain capacity; scheduling never renews the hold', async t => {
   freezePickupClock(t);
-  const slotKey = '2026-11-03|08:00-09:00';
+  const slotKey = '2026-12-08|08:00-09:00';
   const expired = await created();
   const cancelled = await created();
   const change = (id, key = slotKey) => changePickup({ orderId: id, timingKey: 'IMMEDIATE', slotKey: key, actor: 'CUSTOMER' },
@@ -359,7 +359,7 @@ test('independent reservation renewal never resurrects its expired appointment',
 test('an unpaid hold expiring while waiting for the date lock cannot save a replacement', async t => {
   freezePickupClock(t);
   const { order } = await created();
-  const original = '2026-11-03|08:00-09:00', replacement = '2026-11-03|09:00-10:00';
+  const original = '2026-12-08|08:00-09:00', replacement = '2026-12-08|09:00-10:00';
   await legacyBooking(order.id, original);
   // An explicit zero-threshold Item agreement permits the expiry safeguard
   // to be exercised independently of the new payment threshold.
@@ -621,46 +621,46 @@ test('reading and retaining a legacy half-day appointment never changes it or qu
 });
 
 test('availability counts legacy overlap, respects touching endpoints and ignores cancelled rows', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-02T07:00:00-03:00') });
-  for (let i = 0; i < 3; i++) await fixturePickup('2026-11-02|08:00-12:00');
-  await fixturePickup('2026-11-02|10:00-11:00');
-  const cancelled = await fixturePickup('2026-11-02|10:00-11:00');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
+  for (let i = 0; i < 3; i++) await fixturePickup('2026-12-07|08:00-12:00');
+  await fixturePickup('2026-12-07|10:00-11:00');
+  const cancelled = await fixturePickup('2026-12-07|10:00-11:00');
   await db.query("UPDATE pickup_appointments SET status='CANCELLED',slot_key=NULL WHERE order_id=$1", [cancelled.id]);
   const { order } = await created();
   const buyer = (await pay(order.id, 100_000)).order;
   const available = new Map((await pickupAvailability(buyer, 'IMMEDIATE')).map(s => [s.key, s.remaining]));
-  assert.equal(available.get('2026-11-02|08:00-09:00'), 1);
-  assert.equal(available.get('2026-11-02|09:00-10:00'), 1);
-  assert.equal(available.get('2026-11-02|10:00-11:00'), 0);
-  assert.equal(available.get('2026-11-02|11:00-12:00'), 1);
-  assert.equal(available.get('2026-11-02|12:00-13:00'), 4);
+  assert.equal(available.get('2026-12-07|08:00-09:00'), 1);
+  assert.equal(available.get('2026-12-07|09:00-10:00'), 1);
+  assert.equal(available.get('2026-12-07|10:00-11:00'), 0);
+  assert.equal(available.get('2026-12-07|11:00-12:00'), 1);
+  assert.equal(available.get('2026-12-07|12:00-13:00'), 4);
   await assert.rejects(changePickup({ orderId: buyer.id, timingKey: 'IMMEDIATE',
-    slotKey: '2026-11-02|10:00-11:00', actor: 'ADMIN' }), /completo/);
+    slotKey: '2026-12-07|10:00-11:00', actor: 'ADMIN' }), /completo/);
 });
 
 test('a full legacy window permits its own replacement; failed replacement retains the appointment', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-02T07:00:00-03:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
   const legacy = [];
-  for (let i = 0; i < 4; i++) legacy.push(await fixturePickup('2026-11-02|08:00-12:00'));
-  for (let i = 0; i < 4; i++) await fixturePickup('2026-11-03|13:00-14:00');
+  for (let i = 0; i < 4; i++) legacy.push(await fixturePickup('2026-12-07|08:00-12:00'));
+  for (let i = 0; i < 4; i++) await fixturePickup('2026-12-08|13:00-14:00');
   const before = await rows('SELECT * FROM pickup_appointments WHERE order_id=$1', [legacy[0].id]);
   const notices = await rows();
   await assert.rejects(changePickup({ orderId: legacy[0].id, timingKey: 'IMMEDIATE',
-    slotKey: '2026-11-03|13:00-14:00', actor: 'CUSTOMER' }), /completo/);
+    slotKey: '2026-12-08|13:00-14:00', actor: 'CUSTOMER' }), /completo/);
   assert.deepEqual(await rows('SELECT * FROM pickup_appointments WHERE order_id=$1', [legacy[0].id]), before);
   assert.deepEqual(await rows(), notices);
   const available = await pickupAvailability(legacy[0], 'IMMEDIATE', { status: 'SCHEDULED', slotKey: before[0].slot_key });
-  assert.equal(available.find(s => s.key === '2026-11-02|10:00-11:00').remaining, 1);
+  assert.equal(available.find(s => s.key === '2026-12-07|10:00-11:00').remaining, 1);
   const result = await changePickup({ orderId: legacy[0].id, timingKey: 'IMMEDIATE',
-    slotKey: '2026-11-02|10:00-11:00', actor: 'CUSTOMER' });
-  assert.equal(result.slotKey, '2026-11-02|10:00-11:00');
+    slotKey: '2026-12-07|10:00-11:00', actor: 'CUSTOMER' });
+  assert.equal(result.slotKey, '2026-12-07|10:00-11:00');
   assert.equal(result.revision, 2);
 });
 
 test('failure to enqueue either pickup message rolls back the replacement and both outbox rows', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-02T07:00:00-03:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
   for (const failAgenda of [false, true]) {
-    const legacy = await fixturePickup('2026-11-02|08:00-12:00');
+    const legacy = await fixturePickup('2026-12-07|08:00-12:00');
     const before = await rows();
     query = (sql, params = []) => {
       if (sql.includes('INSERT INTO seller_notifications') && params[0].endsWith(failAgenda ? ':agenda' : ':seller')) {
@@ -669,9 +669,9 @@ test('failure to enqueue either pickup message rolls back the replacement and bo
       return db.query(sql, params);
     };
     await assert.rejects(changePickup({ orderId: legacy.id, timingKey: 'IMMEDIATE',
-      slotKey: '2026-11-02|10:00-11:00', actor: 'ADMIN' }), /outbox failure/);
+      slotKey: '2026-12-07|10:00-11:00', actor: 'ADMIN' }), /outbox failure/);
     assert.equal((await rows('SELECT slot_key FROM pickup_appointments WHERE order_id=$1', [legacy.id]))[0].slot_key,
-      '2026-11-02|08:00-12:00');
+      '2026-12-07|08:00-12:00');
     assert.deepEqual(await rows(), before);
     query = (sql, params = []) => db.query(sql, params);
   }

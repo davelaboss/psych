@@ -2,7 +2,8 @@ import { loadBaseCatalog, PICKUP_RULES } from './commerce.mjs';
 import { database, snapshotWithReservation } from './inventory-database.mjs';
 import { itemPaymentEligibility } from './item-payment-eligibility.mjs';
 import { orderSchedulingEligible } from './order-fulfillments.mjs';
-import { timingKeyForItem, normalizeProductId } from './fulfillment-batches-core.mjs';
+import { normalizeProductId } from './fulfillment-batches-core.mjs';
+import { appointmentItems } from './pickup-appointment.mjs';
 import { readScheduledPickupRows, validPickupDate, withPickupReadSnapshot } from './pickup-calendar.mjs';
 
 const byOrder = (values, row) => {
@@ -74,9 +75,8 @@ export async function readRetiros(start, end, origin, {
   const appointments = snapshot.rows.map(row => {
     const order = snapshotWithReservation(row);
     const orderItems = Array.isArray(order.items) ? order.items : [];
-    const part = orderItems.filter(item => timingKeyForItem(item) === row.timing_key);
     const hasSavedMembership = Array.isArray(row.item_ids);
-    const items = hasSavedMembership ? part.filter(item => row.item_ids.includes(item.productId)) : part;
+    const items = appointmentItems({ items: orderItems }, row.timing_key, row.item_ids);
     const membershipUncertain = !hasSavedMembership || !items.length ||
       new Set(items.map(item => item.productId)).size !== items.length || items.length !== row.item_ids?.length;
     const funding = new Map(itemPaymentEligibility(order, decisionsByOrder.get(row.order_id))
