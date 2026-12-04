@@ -20,6 +20,7 @@ export const PICKUP_RULES = Object.freeze({
   timezone: 'America/Asuncion',
 
   defaultCapacityPerWindow: 4,
+  normalPickup: Object.freeze({ startDate: '2026-12-06', endDate: '2026-12-12' }),
 
   mainPickup: {
     startDate: '2026-10-01',
@@ -68,7 +69,6 @@ export const PICKUP_RULES = Object.freeze({
   },
 
   delayedPickup: {
-    earlyStartDate: '2026-12-06',
     startDate: '2026-12-09',
     endDate: '2026-12-12',
     mode: 'OPEN_DAY',

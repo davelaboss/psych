@@ -5,11 +5,11 @@ import { deriveOrderFulfillmentParts, orderFulfillmentPart, SCHEDULABLE_ORDER_ST
 import { queueOrderNotifications } from './seller-notifications.mjs';
 import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import {isOwnerRetainedOrder} from './owner-retention-core.mjs';
-import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime, pickupVisitSql } from './pickup-appointment.mjs';
-import { pickupBaseRanges, validPickupDate } from './pickup-calendar.mjs';
+import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime, pickupVisitSql, readDeliveredPickupItems } from './pickup-appointment.mjs';
+import { normalizeProductId } from './fulfillment-batches-core.mjs';
+import { pickupBaseRanges } from './pickup-calendar.mjs';
 
 const conflict = message => Object.assign(new Error(message), { status: 409 });
-const windows = PICKUP_RULES.mainPickup;
 const todayLocal = (now = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: PICKUP_RULES.timezone,
   year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 const timeLocal = (now = new Date()) => new Intl.DateTimeFormat('en-GB', { timeZone: PICKUP_RULES.timezone,
@@ -46,28 +46,14 @@ export function pickupSlotKeys(order, timingKey, today, currentTime, decisions =
   return part?.schedulingEligible ? normalPickupSlotKeys(part.items, today, currentTime) : [];
 }
 
-export function itemPickupWindow(item) {
-  const delayed = String(item.saleMode || '').trim().toUpperCase() === 'DELAYED';
-  const originalStart = [item.pickupWindowStart, item.pickupAvailableDate].find(validPickupDate);
-  const startDate = delayed && (!originalStart || originalStart < PICKUP_RULES.delayedPickup.earlyStartDate) ?
-    PICKUP_RULES.delayedPickup.startDate : originalStart || windows.startDate;
-  const endDate = validPickupDate(item.pickupWindowEnd) ? item.pickupWindowEnd : windows.endDate;
-  return { startDate: [startDate, windows.startDate].sort().at(-1), endDate: [endDate, windows.endDate].sort()[0] };
-}
-
-export function sharedPickupWindow(items) {
-  const ranges = items.map(itemPickupWindow);
-  return { startDate: ranges.map(range => range.startDate).sort().at(-1),
-    endDate: ranges.map(range => range.endDate).sort()[0] };
-}
-
 export function normalPickupSlotKeys(items, today, currentTime) {
+  if (!items.length) return [];
   const now = new Date();
   today ??= todayLocal(now);
   currentTime ??= timeLocal(now);
-  const { startDate, endDate } = sharedPickupWindow(items);
+  const { startDate, endDate } = PICKUP_RULES.normalPickup;
   const result = [];
-  for (let day = startDate > today ? startDate : today; startDate && day <= endDate; day = addDay(day)) {
+  for (let day = startDate > today ? startDate : today; day <= endDate; day = addDay(day)) {
     for (const [from, to] of pickupBaseRanges(day)) {
       for (let hour = Number(from.slice(0, 2)); hour < Number(to.slice(0, 2)); hour++) {
         const startTime = `${String(hour).padStart(2, '0')}:00`;
@@ -81,7 +67,11 @@ export function normalPickupSlotKeys(items, today, currentTime) {
 }
 
 export async function pickupAvailability(order, timingKey, appointment = null, decisions = []) {
-  const keys = pickupSlotKeys(order, timingKey, undefined, undefined, decisions);
+  const part = orderFulfillmentPart(order, timingKey, decisions);
+  const delivered = (await readDeliveredPickupItems(database().pool, [order.id])).get(order.id);
+  const items = part?.items.filter(item => part.schedulableItemIds.includes(item.productId) &&
+    !delivered.has(normalizeProductId(item.productId))) || [];
+  const keys = normalPickupSlotKeys(items);
   return availablePickupSlots(keys, order.id, [timingKey], appointment);
 }
 
@@ -122,6 +112,7 @@ export async function pickupFulfillments(order) {
   if (!row) throw Object.assign(new Error('Pedido no encontrado.'), { status: 404 });
   order = snapshotWithReservation(row);
   const decisions = await readItemPaymentDecisions(order.id);
+  const delivered = (await readDeliveredPickupItems(database().pool, [order.id])).get(order.id);
   const appointments = new Map((await getPickupAppointments(order.id))
     .map(appointment => [appointment.timingKey, appointment]));
   const coordinatedIds = new Set([...appointments.values()].filter(appointment =>
@@ -129,14 +120,17 @@ export async function pickupFulfillments(order) {
   const writesPaused = await pickupWritesPaused();
   return Promise.all(deriveOrderFulfillmentParts(order, decisions).map(async part => {
     const appointment = appointments.get(part.timingKey) || null;
-    const schedulableItemIds = part.schedulableItemIds.filter(id => !coordinatedIds.has(id));
+    const itemEligibility = part.itemEligibility.map(item => ({ ...item, delivered: delivered.has(normalizeProductId(item.productId)) }));
+    const schedulableItemIds = itemEligibility.filter(item => !item.delivered && item.schedulingEligible &&
+      !coordinatedIds.has(item.productId)).map(item => item.productId);
     return {
       ...part,
       appointment,
+      itemEligibility,
       schedulableItemIds,
       schedulingEligible: schedulableItemIds.length > 0,
       writesPaused,
-      slots: writesPaused ? [] : await pickupAvailability(order, part.timingKey, appointment, decisions),
+      slots: writesPaused ? [] : await availablePickupSlots(normalPickupSlotKeys(schedulableItemIds), order.id, [part.timingKey], appointment),
     };
   }));
 }
@@ -160,12 +154,15 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
     const existing = (await client.query(`SELECT * FROM pickup_appointments
       WHERE order_id=$1 AND timing_key=$2 FOR UPDATE`, [orderId, normalizedTimingKey])).rows[0];
     const oldKey = existing?.status === 'SCHEDULED' ? existing.slot_key : null;
+    const delivered = slotKey != null ? (await readDeliveredPickupItems(client, [orderId], { lock: true })).get(orderId) : new Set();
     const membership = itemIds === undefined
-      ? existing?.item_ids ?? part.itemIds
+      ? (existing?.item_ids ?? part.itemIds).filter(id => !delivered.has(normalizeProductId(id)))
       : itemIds;
     if (expectedRevision !== undefined && expectedRevision !== (existing?.revision ?? 0)) {
       throw conflict('El retiro cambió. Actualizá la página antes de continuar.');
     }
+    if (slotKey != null && Array.isArray(membership) && (membership.some(id => delivered.has(normalizeProductId(id))) ||
+        (!membership.length && delivered.size))) throw conflict('Los artículos ya entregados no pueden agendarse de nuevo.');
     if (slotKey != null && !part.schedulingEligible) {
       throw conflict('Para agendar, Admin debe confirmar el pago total de cada artículo inmediato o la seña acordada de cada artículo posterior. Subir un comprobante no habilita el retiro. Revisá también si la reserva sigue activa.');
     }
@@ -176,7 +173,7 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
     if (slotKey != null && (await client.query(`SELECT 1 FROM pickup_appointments
       WHERE order_id=$1 AND status='SCHEDULED' AND timing_key LIKE 'COORDINATED:%' AND item_ids && $2::text[]`,
     [orderId, membership])).rows.length) throw conflict('Esos artículos ya tienen un retiro coordinado.');
-    const sameMembership = existing?.item_ids == null ? itemIds === undefined :
+    const sameMembership = existing?.item_ids == null ? itemIds === undefined && membership.length === part.itemIds.length :
       Array.isArray(membership) && [...existing.item_ids].sort().join('\0') === [...membership].sort().join('\0');
     if (slotKey === oldKey && sameMembership) return appointmentJson(existing);
     if (slotKey != null && (typeof slotKey !== 'string' || !slotKey)) {

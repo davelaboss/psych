@@ -1,5 +1,5 @@
 import { requirePickupWrites } from './_shared/pickup-write-control.mjs';
-import { getAuthorizedOrder, jsonResponse } from './_shared/commerce.mjs';
+import { getAuthorizedOrder, jsonResponse, PICKUP_RULES } from './_shared/commerce.mjs';
 import { changePickup, pickupFulfillments } from './_shared/pickup.mjs';
 import { dispatchSellerNotificationsSafely } from './_shared/seller-notifications.mjs';
 import { changeCoordinatedPickup, customerCoordinatedPickup } from './_shared/coordinated-pickup.mjs';
@@ -27,7 +27,7 @@ export default async function handler(request) {
       }
       await dispatchSellerNotificationsSafely();
     }
-    return jsonResponse({ ok: true, fulfillments: await pickupFulfillments(order), coordinated: await customerCoordinatedPickup(orderId) });
+    return jsonResponse({ ok: true, normalWindow: PICKUP_RULES.normalPickup, fulfillments: await pickupFulfillments(order), coordinated: await customerCoordinatedPickup(orderId) });
   } catch (error) {
     if (!error.status) console.error('Customer pickup failed', { code: error.code || 'unknown' });
     return jsonResponse({ error: error.status ? error.message : 'No se pudo agendar el retiro.' }, error.status || 500);

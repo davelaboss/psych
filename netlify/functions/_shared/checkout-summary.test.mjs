@@ -27,11 +27,14 @@ test('checkout leads with supplied totals and retains frozen per-unit, quantity 
   assert.deepEqual(items, before);
 });
 
-test('identical dates appear once; pickup and deposit exceptions stay visible with their item identity', () => {
+test('checkout shows the December 6 policy and preserves original pickup dates and deposit terms', () => {
   const html = render([entry(405), entry(441, { pickupAvailableDate: '2026-12-09' }), entry(526, {
     depositPercent: 40, pickupWindowStart: '2026-12-11', pickupAvailableDate: '2026-12-12',
   })], { total: 32400, dueNow: 9720, future: 22680 });
   assert.equal(html.split('1–8 diciembre 2026').length - 1, 1);
+  assert.match(html, /Retiro habitual del 6 al 12 de diciembre de 2026/);
+  assert.match(html, /Se requiere un turno confirmado y el pago que corresponda/);
+  assert.match(html, /Disponibilidad original · Ítem 405, Ítem 441/);
   assert.equal(html.split('9–12 diciembre 2026').length - 1, 1);
   assert.match(html, /Ítem 405, Ítem 441/);
   assert.match(html, /Ítem 526/);

@@ -6172,20 +6172,23 @@ async function setupAdminPickup(order, notice = '') {
   try {
     const data = await adminFetch(`/api/admin/pickup?id=${encodeURIComponent(order.id)}`);
     target.innerHTML = `<h3>5. Retiros</h3><p>Hora de Paraguay. Nuevos turnos de una hora en el agendamiento habitual.</p>
+      ${data.normalWindow ? `<p>Disponibilidad habitual de los artículos pendientes: ${adminEscape(data.normalWindow.startDate)} a ${adminEscape(data.normalWindow.endDate)}.</p>` : ''}
       ${notice ? `<p role="status">${adminEscape(notice)}</p>` : ''}
       ${data.editor ? ownerPickupEditorMarkup(data.editor) : ''}<div class="admin-pickup-parts">
       <p>Agendar no confirma pagos, modifica saldos ni autoriza una entrega anticipada. David y María deben verificar las obligaciones de pago antes de entregar los artículos.</p>
       ${(data.fulfillments || []).map(part => {
         const appointment = part.appointment?.status === 'SCHEDULED' ? part.appointment : null;
         return `<article class="admin-pickup-part" data-admin-pickup-part="${adminEscapeAttribute(part.timingKey)}">
-          <h4>${adminEscape(part.timingLabel)}</h4>
+          <h4>Disponibilidad original: ${adminEscape(part.timingLabel)}</h4>
           <p>Artículos: ${(part.items || []).map(item => adminEscape(adminFormatItem(item.itemNumber))).join(', ')}</p>
           ${appointment ? `<p><strong>Agendado:</strong> ${adminEscape(appointment.slotKey.replace('|', ' · '))}</p>` : '<p>Sin horario agendado.</p>'}
           ${appointment ? `<p>Items agendados: ${(part.items || []).filter(item => appointment.itemIds == null || appointment.itemIds.includes(item.productId)).map(item => adminEscape(adminFormatItem(item.itemNumber))).join(', ')}. El turno existente se conserva.</p>` : ''}
           ${part.writesPaused ? '<p role="status">Cambios de retiros y decisiones por artículo pausados. Los registros existentes se conservan.</p>' : ''}
-          <p>Inmediatos: pago total confirmado. Posteriores: seña acordada confirmada y saldo antes del retiro. Si Admin confirma el total acordado del pedido sin ambigüedades, todos sus artículos quedan habilitados sin asignaciones separadas. Subir un comprobante no habilita el agendamiento.</p>
-          <ul>${(part.itemEligibility || []).map(item => `<li>${adminEscape(adminFormatItem(part.items.find(i => i.productId === item.productId)?.itemNumber))}: ${item.schedulingEligible ? 'Habilitado' : 'Pendiente de pago, asignación o revisión'} · ${item.fundingSource === 'FULL_ORDER' ? 'Cubierto por pago total del pedido' : 'Asignado'} ${adminMoney(item.fundedPYG)} · Requerido ${item.requiredPYG == null ? 'Revisar acuerdo' : adminMoney(item.requiredPYG)}</li>`).join('')}</ul>
-          ${part.schedulingEligible ? '<p><strong>Pago requerido confirmado para los artículos habilitados.</strong></p>' : '<p>Sin agendamiento habitual para estos artículos. Revisá los pagos y la reserva.</p>'}
+          <p>Inmediatos: pago total confirmado. Posteriores: seña acordada confirmada y saldo antes del retiro. Si Admin confirma el total acordado del pedido sin ambigüedades, se cumple el requisito de pago para los artículos pendientes sin asignaciones separadas. Subir un comprobante no habilita el agendamiento.</p>
+          <ul>${(part.itemEligibility || []).map(item => `<li>${adminEscape(adminFormatItem(part.items.find(i => i.productId === item.productId)?.itemNumber))}: ${item.delivered ? 'Ya entregado' : item.schedulingEligible ? 'Pago requerido confirmado' : 'Pendiente de pago, asignación o revisión'} · ${item.fundingSource === 'FULL_ORDER' ? 'Cubierto por pago total del pedido' : 'Asignado'} ${adminMoney(item.fundedPYG)} · Requerido ${item.requiredPYG == null ? 'Revisar acuerdo' : adminMoney(item.requiredPYG)}</li>`).join('')}</ul>
+          ${part.schedulingEligible ? '<p><strong>Pago requerido confirmado para los artículos habilitados.</strong></p>' :
+            part.itemEligibility?.length && part.itemEligibility.every(item => item.delivered) ? '<p>Todos los artículos de este grupo ya fueron entregados.</p>' :
+              '<p>Sin agendamiento habitual para estos artículos. Revisá los pagos y la reserva.</p>'}
           ${!part.writesPaused && part.schedulingEligible && part.slots.length ? `<form data-admin-pickup-form>
             <fieldset><legend>Artículos para este retiro</legend>${(part.items || []).filter(item => (part.schedulableItemIds || []).includes(item.productId)).map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${!appointment || appointment.itemIds == null || appointment.itemIds.includes(item.productId) ? ' checked' : ''}> ${adminEscape(adminFormatItem(item.itemNumber))}</label>`).join('')}</fieldset>
             <label>Horario <select name="slotKey" required><option value="">Seleccioná fecha y horario</option>
@@ -6243,10 +6246,10 @@ function ownerPickupEditorMarkup(editor) {
       <label>Retiro <select name="visit"><option value="">Nuevo retiro coordinado</option>${visits.map(appointment => `<option value="${adminEscapeAttribute(appointment.timingKey)}">${adminEscape(appointment.slotKey.replace('|', ' · '))}${appointment.ownerException ? ' · Excepción autorizada por el propietario' : ''}</option>`).join('')}</select></label>
       ${editor.orders.map(candidate => `<fieldset data-owner-pickup-order="${adminEscapeAttribute(candidate.orderId)}">
         <legend>Pedido ${adminEscape(candidate.orderId)}</legend>
-        ${candidate.items.map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${candidate === current ? ' checked' : ''}>
+        ${candidate.items.map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${candidate === current && !item.delivered ? ' checked' : ''}>
           ${adminEscape(adminFormatItem(item.itemNumber))} · ${adminEscape(item.title || '')}${item.quantity > 1 ? ` × ${item.quantity}` : ''}
           · Disponibilidad original ${item.originalStart || item.originalEnd ? adminEscape([item.originalStart, item.originalEnd].filter(Boolean).join(' a ')) : item.saleMode === 'DELAYED' ? 'Retiro posterior' : 'Retiro inmediato'}
-          · Horario habitual ${adminEscape(item.window.startDate)} a ${adminEscape(item.window.endDate)}</label>`).join('')}
+          · ${item.delivered ? 'Ya entregado · Solo para excepciones del propietario' : `Horario habitual ${adminEscape(item.window.startDate)} a ${adminEscape(item.window.endDate)}`}</label>`).join('')}
       </fieldset>`).join('')}
       <p data-owner-pickup-reference aria-live="polite"></p>
       <div class="retiro-time-fields"><label>Fecha<input type="date" name="date" required></label>
@@ -6272,20 +6275,19 @@ function bindOwnerPickupEditor(target, order, editor) {
   const groups = [...form.querySelectorAll('[data-owner-pickup-order]')];
   const setItems = (group, candidate, appointment) => {
     for (const input of group.querySelectorAll('input')) {
-      input.checked = visit.value ? Boolean(appointment?.itemIds.includes(input.value)) : candidate.orderId === order.id;
+      input.checked = visit.value ? Boolean(appointment?.itemIds.includes(input.value)) :
+        candidate.orderId === order.id && !candidate.items.find(item => item.productId === input.value)?.delivered;
     }
   };
   const selections = () => groups.map(group => ({ orderId: group.dataset.ownerPickupOrder,
     itemIds: [...group.querySelectorAll('input:checked')].map(input => input.value) })).filter(selection => selection.itemIds.length);
   const showReference = (prefill = false) => {
-    const windows = selections().flatMap(selection => editor.orders.find(candidate => candidate.orderId === selection.orderId)
-      .items.filter(item => selection.itemIds.includes(item.productId)).map(item => item.window));
-    const first = windows.map(window => window.startDate).sort().at(-1);
-    const last = windows.map(window => window.endDate).sort()[0];
-    const hasWindow = first && first <= last;
-    reference.textContent = hasWindow ? `Fecha habitual para todos los artículos seleccionados: ${first} a ${last}.` :
-      windows.length ? 'Los artículos seleccionados no comparten fechas habituales.' : 'Seleccioná al menos un artículo.';
-    if (hasWindow && prefill && !visit.value) {
+    const items = selections().flatMap(selection => editor.orders.find(candidate => candidate.orderId === selection.orderId)
+      .items.filter(item => selection.itemIds.includes(item.productId)));
+    const { startDate: first, endDate: last } = items.find(item => !item.delivered)?.window || {};
+    reference.textContent = first ? `Fecha habitual para los artículos pendientes seleccionados: ${first} a ${last}.` :
+      items.length ? 'Los artículos entregados requieren una excepción del propietario.' : 'Seleccioná al menos un artículo.';
+    if (first && prefill && !visit.value) {
       const today = retirosToday();
       date.value = first > today ? first : today <= last ? today : '';
     }

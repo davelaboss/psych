@@ -5,14 +5,25 @@ import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import { pickupWritesPaused, requirePickupWrites } from './pickup-write-control.mjs';
 import { queueOrderNotifications } from './seller-notifications.mjs';
 import { validPickupDate } from './pickup-calendar.mjs';
-import { activeOrderSql, appointmentJson, availablePickupSlots, itemPickupWindow, normalPickupSlotKeys } from './pickup.mjs';
-import { appointmentItems, coordinationPrefix, isCoordinatedPickup, pickupTime, pickupVisitSql } from './pickup-appointment.mjs';
+import { activeOrderSql, appointmentJson, availablePickupSlots, normalPickupSlotKeys } from './pickup.mjs';
+import { normalizeProductId } from './fulfillment-batches-core.mjs';
+import { appointmentItems, coordinationPrefix, isCoordinatedPickup, pickupTime, pickupVisitSql, readDeliveredPickupItems } from './pickup-appointment.mjs';
 
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const serverCalendarLock = 'coordinated-appointments';
 const scheduled = "status='SCHEDULED'";
+const isDelivered = (ids, itemId) => ids.has(normalizeProductId(itemId));
+const outstandingItems = (order, delivered) => (order.items || []).filter(item => !isDelivered(delivered, item.productId));
+
+function eligibleForCustomerCoordination(parts, items, existingVisit) {
+  if (!items.length) return false;
+  const pendingIds = new Set(items.map(item => item.productId));
+  const pendingParts = parts.filter(part => part.itemIds.some(id => pendingIds.has(id)));
+  const pendingAreFunded = pendingParts.every(part => part.itemIds.every(id => !pendingIds.has(id) || part.schedulableItemIds.includes(id)));
+  return pendingAreFunded && (pendingParts.length > 1 || Boolean(existingVisit));
+}
 
 function validateSlot(slot) {
   const [date, time, extra] = typeof slot === 'string' ? slot.split('|') : [];
@@ -47,6 +58,7 @@ export async function ownerPickupEditor(orderId, client = database().pool) {
   const ids = rows.map(row => row.order_id);
   const appointments = (await client.query(`SELECT * FROM pickup_appointments WHERE order_id=ANY($1::text[]) AND ${scheduled}
     ORDER BY slot_key,timing_key`, [ids])).rows;
+  const delivered = await readDeliveredPickupItems(client, ids);
   return { writesPaused: await pickupWritesPaused(), orders: rows.map(row => {
     const order = snapshotWithReservation(row);
     const own = appointments.filter(appointment => appointment.order_id === row.order_id);
@@ -54,7 +66,8 @@ export async function ownerPickupEditor(orderId, client = database().pool) {
       appointments: own.map(appointment => ({ ...appointmentJson(appointment),
         itemIds: appointmentItems(order, appointment.timing_key, appointment.item_ids).map(item => item.productId) })),
       items: (order.items || []).map(item => ({ productId: item.productId, itemNumber: item.itemNumber,
-        title: item.title, quantity: item.quantity, saleMode: item.saleMode, window: itemPickupWindow(item),
+        title: item.title, quantity: item.quantity, saleMode: item.saleMode,
+        delivered: isDelivered(delivered.get(row.order_id), item.productId), window: PICKUP_RULES.normalPickup,
         originalStart: item.pickupWindowStart || item.pickupAvailableDate || null, originalEnd: item.pickupWindowEnd || null })) };
   }) };
 }
@@ -72,11 +85,19 @@ export async function customerCoordinatedPickup(orderId, client = database().poo
   const decisions = await readItemPaymentDecisions(orderId, client);
   const parts = deriveOrderFulfillmentParts(order, decisions);
   const customerAppointment = coordinated.find(appointment => appointment.changed_by === 'CUSTOMER');
-  const eligible = parts.length > 1 && parts.every(part => part.itemIds.every(id => part.schedulableItemIds.includes(id))) &&
+  const delivered = (await readDeliveredPickupItems(client, [orderId])).get(orderId);
+  const remaining = outstandingItems(order, delivered);
+  const eligible = eligibleForCustomerCoordination(parts, remaining, customerAppointment) &&
     coordinated.every(appointment => appointment.changed_by === 'CUSTOMER');
+  const remainingIds = new Set(remaining.map(item => item.productId));
+  const replacedKeys = rows.filter(row => {
+    if (row === customerAppointment) return true;
+    const members = appointmentItems(order, row.timing_key, row.item_ids);
+    return members.length && members.every(item => remainingIds.has(item.productId));
+  }).map(row => row.timing_key);
   const option = eligible && !await pickupWritesPaused() ? {
     appointment: appointmentJson(customerAppointment), revisions: activeRevisions(rows),
-    slots: await availablePickupSlots(normalPickupSlotKeys(order.items), orderId, rows.map(appointment => appointment.timing_key),
+    slots: await availablePickupSlots(normalPickupSlotKeys(remaining), orderId, replacedKeys,
       appointmentJson(customerAppointment)),
   } : null;
   return { appointments, option };
@@ -129,7 +150,12 @@ export async function changeCoordinatedPickup({ orderId, id, slotKey, selections
       }
     }
     const orders = new Map(orderRows.map(row => [row.order_id, snapshotWithReservation(row)]));
-    if (!owner) requested.set(orderId, (orders.get(orderId).items || []).map(item => item.productId));
+    const delivered = slotKey !== null ? await readDeliveredPickupItems(client, ids, { lock: true }) : new Map();
+    if (!owner) {
+      const remaining = outstandingItems(orders.get(orderId), delivered.get(orderId));
+      if (!remaining.length) throw fail('El pedido no tiene artículos pendientes de retiro.');
+      requested.set(orderId, remaining.map(item => item.productId));
+    }
     const items = [];
     let customerEligible = true;
     for (const [selectedId, itemIds] of requested) {
@@ -138,8 +164,12 @@ export async function changeCoordinatedPickup({ orderId, id, slotKey, selections
       if (!itemIds.length || selected.length !== itemIds.length) throw fail('Seleccioná únicamente artículos que pertenecen a cada pedido.');
       const decisions = await readItemPaymentDecisions(selectedId, client);
       const parts = deriveOrderFulfillmentParts(order, decisions);
-      const allowed = new Set(parts.flatMap(part => part.schedulableItemIds));
-      customerEligible &&= itemIds.every(itemId => allowed.has(itemId)) && (owner || parts.length > 1);
+      if (owner) {
+        const allowed = new Set(parts.flatMap(part => part.schedulableItemIds));
+        customerEligible &&= itemIds.every(itemId => allowed.has(itemId) && !isDelivered(delivered.get(selectedId), itemId));
+      } else {
+        customerEligible = eligibleForCustomerCoordination(parts, selected, previous.length > 0);
+      }
       items.push(...selected);
     }
     const existing = (await client.query(`SELECT * FROM pickup_appointments

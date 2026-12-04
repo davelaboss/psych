@@ -1009,7 +1009,7 @@
         </div>
         <div class="card-availability">
           <span class="${!available ? 'status-unavailable' : held || delayed ? 'status-later' : 'status-now'}">
-            ${held ? 'RESERVADO' : !available ? 'VENDIDO' : !canBuy ? 'NO DISPONIBLE' : delayed ? 'RETIRO 9–12 DIC.' : 'DISPONIBLE AHORA'}
+            ${held ? 'RESERVADO' : !available ? 'VENDIDO' : !canBuy ? 'NO DISPONIBLE' : delayed ? 'RETIRO 6–12 DIC.' : 'DISPONIBLE AHORA'}
           </span>
           ${delayed && canBuy ? `<span class="deposit-note">Seña ${Number(product.depositPercent || 25)}%</span>` : ''}
         </div>

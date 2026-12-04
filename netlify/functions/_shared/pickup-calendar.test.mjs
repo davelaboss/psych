@@ -10,7 +10,7 @@ import { setInventoryDatabaseClientForTests } from './inventory-database.mjs';
 import { createPickupCalendarHandler } from '../admin-pickup-calendar.mjs';
 
 let db;
-const date = '2026-12-01', slot = `${date}|09:00-10:00`;
+const date = '2026-12-07', slot = `${date}|09:00-10:00`;
 const clock = Date.parse('2026-11-01T12:00:00Z');
 test.before(async () => {
   db = new PGlite();
@@ -62,9 +62,9 @@ test('December opening hours and the December 12 immediate cutoff apply together
   assert.equal(immediate.at(-1), '2026-12-12|19:00-20:00');
   const delayed = { ...order, items: [{ ...order.items[0], saleMode: 'DELAYED', pickupWindowStart: '2026-12-01', pickupWindowEnd: '2026-12-20' }] };
   const keys = pickupSlotKeys(delayed, 'DELAYED:2026-12-01:2026-12-20', '2026-11-01', '00:00');
-  assert.deepEqual([...new Set(keys.map(k => k.slice(0, 10)))], ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);
+  assert.deepEqual([...new Set(keys.map(k => k.slice(0, 10)))], ['2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);
   const narrow = { ...order, items: [{ ...order.items[0], saleMode: 'DELAYED', pickupWindowStart: '2026-12-10', pickupWindowEnd: '2026-12-11' }] };
-  assert.deepEqual([...new Set(pickupSlotKeys(narrow, 'DELAYED:2026-12-10:2026-12-11', '2026-11-01', '00:00').map(k => k.slice(0, 10)))], ['2026-12-10', '2026-12-11']);
+  assert.deepEqual([...new Set(pickupSlotKeys(narrow, 'DELAYED:2026-12-10:2026-12-11', '2026-11-01', '00:00').map(k => k.slice(0, 10)))], ['2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);
 });
 
 test('preview identifies every affected buyer and legacy overlap without changing any appointment or financial record', async () => {
@@ -162,14 +162,14 @@ test('multiple blocks, edits across dates, all-day, stale edits and removal pers
   const order = await fixture(slot); await save(draft()); await save(draft({ start: '15:00', end: '16:00' }));
   let calendar = await readPickupCalendar('2026-12', db); assert.equal(calendar.blocks.length, 2);
   let first = calendar.blocks[0];
-  await save({ ...first, date: '2026-12-02', allDay: true });
+  await save({ ...first, date: '2026-12-09', allDay: true });
   await assert.rejects(save(first), /cambió/);
   calendar = await readPickupCalendar('2026-12', db);
   first = calendar.blocks.find(b => b.id === first.id);
   assert.equal(first.start, '00:00'); assert.equal(first.end, '24:00');
-  assert.ok(!(await pickupAvailability(order, 'IMMEDIATE')).some(s => s.key.startsWith('2026-12-02|')));
+  assert.ok(!(await pickupAvailability(order, 'IMMEDIATE')).some(s => s.key.startsWith('2026-12-09|')));
   await changePickupBlackout({ ...first, action: 'remove' });
-  assert.ok((await pickupAvailability(order, 'IMMEDIATE')).some(s => s.key.startsWith('2026-12-02|')));
+  assert.ok((await pickupAvailability(order, 'IMMEDIATE')).some(s => s.key.startsWith('2026-12-09|')));
   assert.equal((await db.query('SELECT status FROM pickup_appointments WHERE order_id=$1', [order.id])).rows[0].status, 'SCHEDULED');
 });
 

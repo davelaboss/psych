@@ -9,7 +9,7 @@ import customerEndpoint from '../customer-pickup.mjs';
 import { hashAccessToken, PICKUP_RULES } from './commerce.mjs';
 import { changeCoordinatedPickup, customerCoordinatedPickup, ownerPickupEditor } from './coordinated-pickup.mjs';
 import { setInventoryDatabaseClientForTests } from './inventory-database.mjs';
-import { changePickup, normalPickupSlotKeys, pickupAvailability } from './pickup.mjs';
+import { changePickup, normalPickupSlotKeys, pickupAvailability, pickupFulfillments } from './pickup.mjs';
 import { readPickupCalendar } from './pickup-calendar.mjs';
 import { readRetiros } from './retiros-reading.mjs';
 import { initializePickupControlForTests } from './test-support/pickup-control.mjs';
@@ -70,14 +70,21 @@ async function ownerRequest(order, selected, overrides = {}) {
 
 const save = (body, deps = {}) => changeCoordinatedPickup(body, { transaction, ...deps });
 const days = items => [...new Set(normalPickupSlotKeys(items, '2026-12-05', '00:00').map(key => key.split('|')[0]))];
+async function recordDelivery(order, group, productId, timingKey) {
+  const batch = randomUUID();
+  await db.query(`INSERT INTO fulfillment_batches(fulfillment_batch_id,buyer_group_id,timing_key,status,auto_attach,delivered_at)
+    VALUES($1,$2,$3,'DELIVERED',false,clock_timestamp())`, [batch, group, timingKey]);
+  await db.query(`INSERT INTO fulfillment_batch_items(order_id,product_id,fulfillment_batch_id,assignment_mode)
+    VALUES($1,$2,$3,'AUTO_NEW')`, [order.id, productId, batch]);
+}
 
-test('the three normal windows include December 12 and a mixed pickup uses the latest Item date', () => {
+test('all original categories and mixed pickups share the December 6–12 normal window', () => {
   const immediate = item('now');
   const sixth = item('sixth', '2026-12-06');
   const ninth = item('ninth', '2026-12-09');
-  assert.deepEqual(days([immediate]), ['05', '06', '07', '08', '09', '10', '11', '12'].map(day => `2026-12-${day}`));
-  assert.deepEqual(days([sixth]), days([immediate]).slice(1));
-  assert.deepEqual(days([ninth]), days([immediate]).slice(4));
+  assert.deepEqual(days([immediate]), ['06', '07', '08', '09', '10', '11', '12'].map(day => `2026-12-${day}`));
+  assert.deepEqual(days([sixth]), days([immediate]));
+  assert.deepEqual(days([ninth]), days([immediate]));
   assert.deepEqual(days([immediate, sixth, ninth]), days([ninth]));
   assert.deepEqual(days([item('legacy', '2026-12-01')]), days([ninth]));
   assert.equal(PICKUP_RULES.delayedFinalPayment.endDate, '2026-12-08');
@@ -139,15 +146,60 @@ test('one owner visit handles mixed, partial and multiple orders with no busines
   assert.deepEqual(await business(), before);
 });
 
+test('a delivered multi-unit line is excluded from normal booking while its existing appointment stays visible', async () => {
+  const group = randomUUID();
+  const order = await seed([{ ...item('taken'), quantity: 2 }, item('still-here')], { group });
+  const booking = { orderId: order.id, timingKey: 'IMMEDIATE', slotKey: '2026-12-06|13:00-14:00', actor: 'CUSTOMER' };
+  await changePickup(booking);
+  await recordDelivery(order, group, 'taken', 'IMMEDIATE');
+  const before = await scheduledRows([order.id]);
+  const [fulfillment] = await pickupFulfillments(order);
+  assert.deepEqual(fulfillment.schedulableItemIds, ['still-here']);
+  assert.equal(fulfillment.itemEligibility.find(item => item.productId === 'taken').delivered, true);
+  assert.ok(fulfillment.slots.some(slot => slot.key.startsWith('2026-12-06')));
+  const owner = (await ownerPickupEditor(order.id, db)).orders[0];
+  assert.deepEqual(owner.items.map(({ productId, quantity, delivered }) => [productId, quantity, delivered]),
+    [['taken', 2, true], ['still-here', 1, false]]);
+  assert.deepEqual(await scheduledRows([order.id]), before);
+  for (const actor of ['CUSTOMER', 'ADMIN']) {
+    await assert.rejects(changePickup({ ...booking, actor, itemIds: ['taken'] }), /ya entregados/);
+  }
+  assert.deepEqual(await scheduledRows([order.id]), before);
+  await changePickup({ ...booking, slotKey: '2026-12-08|13:00-14:00' });
+  assert.deepEqual((await scheduledRows([order.id]))[0].item_ids, ['still-here']);
+  const exception = await ownerRequest(order, [{ ...order, items: order.items.slice(0, 1) }], { slotKey: '2026-12-08|14:00-15:00' });
+  assert.equal((await save(exception)).ownerException, true);
+});
+
+test('customer coordinated rescheduling keeps only outstanding items and stops when all items are delivered', async () => {
+  const group = randomUUID();
+  const order = await seed([item('ready'), item('early-policy', '2026-12-09')], { group });
+  const id = randomUUID();
+  const booking = { orderId: order.id, id, actor: 'CUSTOMER', slotKey: '2026-12-06|15:00-16:00', revisions: { [order.id]: {} } };
+  await save(booking);
+  await recordDelivery(order, group, 'ready', 'IMMEDIATE');
+  const before = await scheduledRows([order.id]);
+  const { option } = await customerCoordinatedPickup(order.id, db);
+  assert.ok(option.slots.some(slot => slot.key.startsWith('2026-12-07')));
+  assert.deepEqual(await scheduledRows([order.id]), before);
+  await save({ ...booking, selections: [{ orderId: order.id, itemIds: ['ready'] }],
+    slotKey: '2026-12-07|15:00-16:00', revisions: { [order.id]: option.revisions } });
+  assert.deepEqual((await scheduledRows([order.id]))[0].item_ids, ['early-policy']);
+  await recordDelivery(order, group, 'early-policy', 'DELAYED:2026-12-09:2026-12-12');
+  assert.equal((await customerCoordinatedPickup(order.id, db)).option, null);
+  assert.ok((await pickupFulfillments(order)).every(part => !part.schedulableItemIds.length && !part.slots.length));
+  await assert.rejects(save(booking), /no tiene artículos pendientes/);
+});
+
 test('customer coordination honors mixed availability, payment, pause and owner-managed scope', async () => {
   const first = await seed([item('d'), item('e', '2026-12-06'), item('f', '2026-12-09')]);
   const clientRequest = { actor: 'CUSTOMER', id: randomUUID(), orderId: first.id, revisions: { [first.id]: {} }, slotKey: slot };
-  await assert.rejects(save({ ...clientRequest, slotKey: '2026-12-06|10:00-11:00' }), /no está disponible/);
+  await assert.rejects(save({ ...clientRequest, slotKey: '2026-12-05|10:00-11:00' }), /no está disponible/);
   await assert.rejects(save({ ...clientRequest, slotKey: `${slot}|OWNER_EXCEPTION` }), /fecha válida/);
   const initial = await save(clientRequest);
   assert.equal(initial.ownerException, false);
   const option = (await customerCoordinatedPickup(first.id, db)).option;
-  assert.ok(option.slots.filter(candidate => candidate.remaining).every(candidate => candidate.key >= '2026-12-09'));
+  assert.ok(option.slots.filter(candidate => candidate.remaining).every(candidate => candidate.key >= '2026-12-06'));
   await save({ ...clientRequest, slotKey: '2026-12-10|10:00-11:00', revisions: { [first.id]: option.revisions } });
   const owner = await ownerRequest(first, [first], { id: clientRequest.id, slotKey: '2026-12-04|07:30-08:30' });
   await save(owner);
@@ -239,12 +291,13 @@ test('the mobile Admin editor coordinates two orders and the private page displa
     }
     await page.evaluate(({ order, token }) => {
       globalThis.escapeHtml = adminEscape;
+      globalThis.formatPickupWindow = (start, end) => start + ' a ' + end;
       ADMIN_STATE.token = token;
       return setupAdminPickup(order);
     }, { order: first, token: credential });
     const editor = page.locator('[data-owner-pickup-form]');
     await editor.getByRole('checkbox', { name: /Item 303/ }).check();
-    await editor.getByText(/Fecha habitual.*2026-12-09 a 2026-12-12/).waitFor();
+    await editor.getByText(/Fecha habitual.*2026-12-06 a 2026-12-12/).waitFor();
     await editor.getByLabel('Fecha', { exact: true }).fill('2026-12-14');
     await editor.getByLabel('Inicio').fill('06:15');
     await editor.getByLabel('Fin').fill('06:45');

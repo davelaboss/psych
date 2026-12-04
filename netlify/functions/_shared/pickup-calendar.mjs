@@ -70,13 +70,14 @@ export async function readPickupCalendar(month, client = database().pool) {
   const start = `${month}-01`;
   const next = new Date(`${start}T12:00:00Z`); next.setUTCMonth(next.getUTCMonth() + 1);
   const end = next.toISOString().slice(0, 10);
+  const { startDate, endDate } = PICKUP_RULES.normalPickup;
   // One snapshot: counts, warnings and reasons correspond to the same committed state.
   return withPickupReadSnapshot(client, async tx => {
     const blocks = (await tx.query(`${blockSelect} WHERE pickup_date>=$1::date AND pickup_date<$2::date ORDER BY pickup_date,start_time,id`, [start, end])).rows.map(blockJson);
     const appointments = (await readScheduledPickupRows(tx, start, end)).map(calendarAppointment);
     const days = [];
     for (let day = start; day < end;) {
-      days.push({ date: day, ranges: pickupBaseRanges(day) });
+      days.push({ date: day, ranges: day >= startDate && day <= endDate ? pickupBaseRanges(day) : [] });
       day = new Date(Date.parse(`${day}T12:00:00Z`) + 86400000).toISOString().slice(0, 10);
     }
     return { month, timezone: PICKUP_RULES.timezone, days, blocks, appointments };

@@ -1,5 +1,5 @@
 import { requirePickupWrites } from './_shared/pickup-write-control.mjs';
-import { adminAuthorized, jsonResponse } from './_shared/commerce.mjs';
+import { adminAuthorized, jsonResponse, PICKUP_RULES } from './_shared/commerce.mjs';
 import { changePickup, listUpcomingPickups, pickupFulfillments } from './_shared/pickup.mjs';
 import { getOrderSnapshot } from './_shared/inventory-database.mjs';
 import { dispatchSellerNotificationsSafely } from './_shared/seller-notifications.mjs';
@@ -29,7 +29,7 @@ export default async function handler(request) {
       }
       await dispatchSellerNotificationsSafely();
     }
-    return jsonResponse({ ok: true, fulfillments: await pickupFulfillments(order),
+    return jsonResponse({ ok: true, normalWindow: PICKUP_RULES.normalPickup, fulfillments: await pickupFulfillments(order),
       decisions: await readItemPaymentDecisions(orderId), editor: await ownerPickupEditor(orderId), coordinated });
   } catch (error) {
     if (!error.status) console.error('Admin pickup failed', { code: error.code || 'unknown' });
