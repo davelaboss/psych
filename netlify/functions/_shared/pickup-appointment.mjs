@@ -13,10 +13,6 @@ export function appointmentItems(order, timingKey, itemIds) {
     (itemIds == null ? !isCoordinatedPickup(timingKey) : itemIds.includes(item.productId)));
 }
 
-// A visit can have several order rows. Each uncoordinated row is its own visit.
-export const pickupVisitSql = alias => `CASE WHEN ${alias}.timing_key LIKE 'COORDINATED:%'
-  THEN ARRAY[${alias}.timing_key] ELSE ARRAY[${alias}.order_id,${alias}.timing_key] END`;
-
 export async function readDeliveredPickupItems(client, orderIds, { lock = false } = {}) {
   if (lock) {
     // Checkout rows are already locked. Do not wait on a delivery operation

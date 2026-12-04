@@ -45,20 +45,17 @@ function groupRetiroAppointments(appointments) {
   return [...visits.values()];
 }
 
-// Split base hours at every appointment/block boundary, then combine equal adjacent ranges.
-function retiroDayRanges(day, blocks, appointments) {
+// Split base hours at blackout boundaries, then combine equal adjacent ranges.
+function retiroDayRanges(day, blocks) {
   const ranges = [];
   for (const base of day.ranges) {
     const [from, to] = base.map(retiroMinutes);
-    const points = [...new Set([from, to, ...blocks.flatMap(b => [retiroMinutes(b.start), retiroMinutes(b.end)]),
-      ...appointments.flatMap(a => retiroRange(a.slotKey))].filter(t => t >= from && t <= to))].sort((a, b) => a - b);
+    const points = [...new Set([from, to, ...blocks.flatMap(b => [retiroMinutes(b.start), retiroMinutes(b.end)])]
+      .filter(t => t >= from && t <= to))].sort((a, b) => a - b);
     for (let i = 0; i < points.length - 1; i++) {
       const start = points[i], end = points[i + 1];
       const blocked = blocks.some(b => retiroMinutes(b.start) < end && retiroMinutes(b.end) > start);
-      const remaining = Math.max(0, 4 - appointments.filter(a => {
-        const [aStart, aEnd] = retiroRange(a.slotKey); return aStart < end && aEnd > start;
-      }).length);
-      const label = blocked ? 'Bloqueado' : remaining ? `Disponible · ${remaining} lugar(es)` : 'Completo';
+      const label = blocked ? 'Bloqueado' : 'Disponible';
       const previous = ranges.at(-1);
       if (previous?.label === label && previous.end === start) previous.end = end;
       else ranges.push({ start, end, label, blocked });
@@ -114,7 +111,7 @@ function drawRetirosCalendar(target) {
     ${data.days.map(day => {
       const blocks = data.blocks.filter(b => b.date === day.date);
       const appointments = groupRetiroAppointments(data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`)));
-      const available = retiroDayRanges(day, blocks, appointments).some(r => !r.blocked && r.label !== 'Completo');
+      const available = retiroDayRanges(day, blocks).some(r => !r.blocked);
       const warning = appointments.some(a => a.needsReschedule);
       return `<button type="button" data-retiro-date="${day.date}" aria-pressed="${day.date === RETIROS.date}"
         aria-label="${day.date}: ${available ? 'con disponibilidad' : 'sin disponibilidad'}, ${appointments.length} turnos, ${blocks.length} bloqueos${warning ? ', necesita reprogramar' : ''}"
@@ -140,7 +137,7 @@ function drawRetirosDay(target) {
   const day = RETIROS.data.days.find(d => d.date === RETIROS.date); if (!day) return;
   const blocks = RETIROS.data.blocks.filter(b => b.date === day.date);
   const appointments = groupRetiroAppointments(RETIROS.data.appointments.filter(a => a.slotKey.startsWith(`${day.date}|`)));
-  const ranges = retiroDayRanges(day, blocks, appointments);
+  const ranges = retiroDayRanges(day, blocks);
   const entries = [
     ...ranges.map(r => ({ start: r.start, type: 2, html: `<li class="retiro-range ${r.blocked ? 'is-blocked' : ''}"><strong>${retiroTime(r.start)}–${retiroTime(r.end)}</strong> ${r.label}</li>` })),
     ...blocks.map(b => ({ start: retiroMinutes(b.start), type: 0, html: `<li class="retiro-block"><strong>${b.start}–${b.end} · Bloqueo del propietario</strong>

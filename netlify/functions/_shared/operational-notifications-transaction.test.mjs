@@ -288,7 +288,7 @@ for (const delayed of [false, true]) for (const actor of ['CUSTOMER', 'ADMIN']) 
   }
 }
 
-test('expired and cancelled unpaid orders cannot book or retain capacity; scheduling never renews the hold', async t => {
+test('expired and cancelled unpaid orders cannot book; scheduling never renews the hold', async t => {
   freezePickupClock(t);
   const slotKey = '2026-12-08|08:00-09:00';
   const expired = await created();
@@ -308,7 +308,7 @@ test('expired and cancelled unpaid orders cannot book or retain capacity; schedu
   const active = await created();
   await pay(active.order.id, 100_000);
   const slots = await pickupAvailability(await getOrderSnapshot(active.order.id), 'IMMEDIATE');
-  assert.equal(slots.find(slot => slot.key === slotKey).remaining, 4);
+  assert.ok(slots.some(slot => slot.key === slotKey));
   assert.deepEqual(await listUpcomingPickups(), []);
   // Existing cancellation remains available even after an unpaid appointment.
   await change(expired.order.id, null);
@@ -623,7 +623,7 @@ test('reading and retaining a legacy half-day appointment never changes it or qu
   assert.deepEqual(await rows(), notices);
 });
 
-test('availability counts legacy overlap, respects touching endpoints and ignores cancelled rows', async t => {
+test('four overlapping legacy and hourly appointments leave the hour available for another booking', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
   for (let i = 0; i < 3; i++) await fixturePickup('2026-12-07|08:00-12:00');
   await fixturePickup('2026-12-07|10:00-11:00');
@@ -631,29 +631,28 @@ test('availability counts legacy overlap, respects touching endpoints and ignore
   await db.query("UPDATE pickup_appointments SET status='CANCELLED',slot_key=NULL WHERE order_id=$1", [cancelled.id]);
   const { order } = await created();
   const buyer = (await pay(order.id, 100_000)).order;
-  const available = new Map((await pickupAvailability(buyer, 'IMMEDIATE')).map(s => [s.key, s.remaining]));
-  assert.equal(available.get('2026-12-07|08:00-09:00'), 1);
-  assert.equal(available.get('2026-12-07|09:00-10:00'), 1);
-  assert.equal(available.get('2026-12-07|10:00-11:00'), 0);
-  assert.equal(available.get('2026-12-07|11:00-12:00'), 1);
-  assert.equal(available.get('2026-12-07|12:00-13:00'), 4);
-  await assert.rejects(changePickup({ orderId: buyer.id, timingKey: 'IMMEDIATE',
-    slotKey: '2026-12-07|10:00-11:00', actor: 'ADMIN' }), /completo/);
+  const slotKey = '2026-12-07|10:00-11:00';
+  assert.deepEqual((await pickupAvailability(buyer, 'IMMEDIATE')).find(s => s.key === slotKey), { key: slotKey, selected: false });
+  const appointment = await changePickup({ orderId: buyer.id, timingKey: 'IMMEDIATE', slotKey, actor: 'ADMIN' });
+  assert.equal(appointment.status, 'SCHEDULED');
+  assert.equal(appointment.slotKey, slotKey);
 });
 
-test('a full legacy window permits its own replacement; failed replacement retains the appointment', async t => {
+test('a blackout rejects a replacement and preserves the legacy appointment and outbox', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:00:00-03:00') });
   const legacy = [];
   for (let i = 0; i < 4; i++) legacy.push(await fixturePickup('2026-12-07|08:00-12:00'));
   for (let i = 0; i < 4; i++) await fixturePickup('2026-12-08|13:00-14:00');
+  await db.query(`INSERT INTO pickup_blackouts(id,pickup_date,start_time,end_time,reason)
+    VALUES($1,'2026-12-08','13:00','14:00','Synthetic')`, [randomUUID()]);
   const before = await rows('SELECT * FROM pickup_appointments WHERE order_id=$1', [legacy[0].id]);
   const notices = await rows();
   await assert.rejects(changePickup({ orderId: legacy[0].id, timingKey: 'IMMEDIATE',
-    slotKey: '2026-12-08|13:00-14:00', actor: 'CUSTOMER' }), /completo/);
+    slotKey: '2026-12-08|13:00-14:00', actor: 'CUSTOMER' }), /bloqueado/);
   assert.deepEqual(await rows('SELECT * FROM pickup_appointments WHERE order_id=$1', [legacy[0].id]), before);
   assert.deepEqual(await rows(), notices);
   const available = await pickupAvailability(legacy[0], 'IMMEDIATE', { status: 'SCHEDULED', slotKey: before[0].slot_key });
-  assert.equal(available.find(s => s.key === '2026-12-07|10:00-11:00').remaining, 1);
+  assert.ok(available.some(s => s.key === '2026-12-07|10:00-11:00'));
   const result = await changePickup({ orderId: legacy[0].id, timingKey: 'IMMEDIATE',
     slotKey: '2026-12-07|10:00-11:00', actor: 'CUSTOMER' });
   assert.equal(result.slotKey, '2026-12-07|10:00-11:00');

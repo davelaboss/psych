@@ -178,27 +178,30 @@ const change = (id, slotKey, dependencies) => changePickup({ orderId: id, timing
   slotKey, actor: 'ADMIN' }, dependencies);
 const notices = async () => (await pool.query('SELECT * FROM seller_notifications ORDER BY event_key')).rows;
 
-test('simultaneous hourly requests cannot exceed four overlapping appointments', { skip: !connectionString }, async () => {
+test('eight simultaneous customer bookings share an hour and preserve existing overlapping appointments', { skip: !connectionString }, async () => {
   for (let i = 0; i < 3; i++) await fixture(legacy);
+  const before = (await pool.query('SELECT * FROM pickup_appointments WHERE slot_key=$1 ORDER BY order_id', [legacy])).rows;
   const buyers = await Promise.all(Array.from({ length: 8 }, () => fixture()));
-  const attempts = await Promise.allSettled(buyers.map(id => change(id, hourly)));
-  assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
-  assert.ok(attempts.filter(r => r.status === 'rejected').every(r => r.reason.status === 409));
-  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pickup_appointments WHERE status='SCHEDULED'")).rows[0].n, 4);
-  assert.equal((await notices()).length, 1);
+  const appointments = await Promise.all(buyers.map(orderId => changePickup({ orderId, timingKey: 'IMMEDIATE',
+    slotKey: hourly, actor: 'CUSTOMER' })));
+  assert.ok(appointments.every(a => a.status === 'SCHEDULED' && a.revision === 1 && a.slotKey === hourly));
+  assert.deepEqual((await pool.query('SELECT * FROM pickup_appointments WHERE slot_key=$1 ORDER BY order_id', [legacy])).rows, before);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pickup_appointments WHERE status='SCHEDULED'")).rows[0].n, 11);
+  const pickupNotices = await notices();
+  assert.deepEqual(pickupNotices.map(row => row.order_id).sort(), [...buyers].sort());
+  assert.ok(pickupNotices.every(row => row.subject === `Retiro agendado · ${row.order_id}`));
 });
 
-test('different overlapping legacy/hourly keys share the date lock', { skip: !connectionString }, async () => {
+test('concurrent legacy and hourly writers can book overlapping times', { skip: !connectionString }, async () => {
   for (let i = 0; i < 3; i++) await fixture(legacy);
   const [first, second] = await Promise.all([fixture(), fixture()]);
   // Exercise the transaction's compatibility boundary with a legacy writer:
   // different slot rows must still serialize against the same date row.
-  const attempts = await Promise.allSettled([
+  const appointments = await Promise.all([
     change(first, legacy, { slotKeys: () => [legacy] }), change(second, hourly),
   ]);
-  assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
-  assert.equal(attempts.find(r => r.status === 'rejected').reason.status, 409);
-  assert.equal((await notices()).length, 1);
+  assert.deepEqual(appointments.map(a => a.slotKey), [legacy, hourly]);
+  assert.equal((await notices()).length, 2);
 });
 
 test('simultaneous retries of one appointment produce one revision and exactly one notice', { skip: !connectionString }, async () => {

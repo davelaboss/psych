@@ -6192,8 +6192,8 @@ async function setupAdminPickup(order, notice = '') {
           ${!part.writesPaused && part.schedulingEligible && part.slots.length ? `<form data-admin-pickup-form>
             <fieldset><legend>Artículos para este retiro</legend>${(part.items || []).filter(item => (part.schedulableItemIds || []).includes(item.productId)).map(item => `<label><input type="checkbox" name="itemIds" value="${adminEscapeAttribute(item.productId)}"${!appointment || appointment.itemIds == null || appointment.itemIds.includes(item.productId) ? ' checked' : ''}> ${adminEscape(adminFormatItem(item.itemNumber))}</label>`).join('')}</fieldset>
             <label>Horario <select name="slotKey" required><option value="">Seleccioná fecha y horario</option>
-              ${part.slots.filter(slot => slot.remaining > 0 || slot.selected).map(slot =>
-                `<option value="${adminEscapeAttribute(slot.key)}"${slot.selected ? ' selected' : ''}>${adminEscape(slot.key.replace('|', ' · '))} · ${slot.remaining} lugar(es)</option>`).join('')}</select></label>
+              ${part.slots.map(slot =>
+                `<option value="${adminEscapeAttribute(slot.key)}"${slot.selected ? ' selected' : ''}>${adminEscape(slot.key.replace('|', ' · '))}</option>`).join('')}</select></label>
             <button class="primary-action" type="submit">${appointment ? 'Cambiar este retiro' : 'Agendar este retiro'}</button>
           </form>` : ''}
           ${appointment && !part.writesPaused ? '<button class="secondary-action" type="button" data-admin-cancel-pickup>Cancelar este retiro</button>' : ''}

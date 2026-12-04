@@ -19,7 +19,6 @@ export const SALES_CLOSE_AT =
 export const PICKUP_RULES = Object.freeze({
   timezone: 'America/Asuncion',
 
-  defaultCapacityPerWindow: 4,
   normalPickup: Object.freeze({ startDate: '2026-12-06', endDate: '2026-12-12' }),
 
   mainPickup: {
