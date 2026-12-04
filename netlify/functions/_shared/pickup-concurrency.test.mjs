@@ -11,6 +11,7 @@ import { setInventoryDatabaseClientForTests } from './inventory-database.mjs';
 import { drainSellerNotifications } from './seller-notifications.mjs';
 import { changePickupBlackout } from './pickup-calendar.mjs';
 import { appendItemPaymentDecision } from './item-payment-decisions.mjs';
+import { changeCoordinatedPickup } from './coordinated-pickup.mjs';
 
 // Optional real PostgreSQL coverage for row blocking and independent workers.
 // Run with PICKUP_TEST_DATABASE_URL pointing to an expendable local database
@@ -186,6 +187,20 @@ test('simultaneous retries of one appointment produce one revision and exactly t
   const buyer = await fixture();
   const attempts = await Promise.all(Array.from({ length: 6 }, () => change(buyer, hourly)));
   assert.ok(attempts.every(a => a.revision === 1 && a.slotKey === hourly));
+  assert.equal((await notices()).length, 2);
+});
+
+test('independent owner edits cannot move the same Item into two coordinated visits', { skip: !connectionString }, async () => {
+  const orderId = await fixture(hourly);
+  const request = { actor: 'ADMIN', orderId, selections: [{ orderId, itemIds: ['synthetic'] }],
+    revisions: { [orderId]: { IMMEDIATE: 1 } } };
+  const attempts = await Promise.allSettled(['2026-12-13|06:15-06:35', '2026-12-14|07:15-07:35'].map(slotKey =>
+    changeCoordinatedPickup({ ...request, id: randomUUID(), slotKey })));
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(attempts.find(result => result.status === 'rejected').reason.status, 409);
+  const { rows } = await pool.query('SELECT status,revision,slot_key FROM pickup_appointments WHERE order_id=$1 ORDER BY status', [orderId]);
+  assert.deepEqual(rows.map(row => [row.status, row.revision]), [['CANCELLED', 2], ['SCHEDULED', 1]]);
+  assert.match(rows[1].slot_key, /OWNER_EXCEPTION$/);
   assert.equal((await notices()).length, 2);
 });
 

@@ -52,14 +52,14 @@ async function save(body) {
 }
 const book = (order, key = slot) => changePickup({ orderId: order.id, timingKey: 'IMMEDIATE', slotKey: key, actor: 'CUSTOMER' });
 
-test('the four December overrides alone open 08–20; all eligibility boundaries are preserved', async () => {
+test('December opening hours and the December 12 immediate cutoff apply together', async () => {
   for (const day of ['2026-12-01', '2026-12-05', '2026-12-08', '2026-12-12']) assert.deepEqual(pickupBaseRanges(day), [['08:00', '20:00']]);
   assert.deepEqual(pickupBaseRanges('2026-11-03'), [['08:00', '12:00'], ['13:00', '16:00']]);
   assert.deepEqual(pickupBaseRanges('2026-11-07'), [['14:00', '17:00']]);
   const order = await fixture();
   const immediate = pickupSlotKeys(order, 'IMMEDIATE', '2026-11-01', '00:00');
   assert.equal(immediate.filter(k => k.startsWith('2026-12-08|')).length, 12);
-  assert.ok(immediate.every(k => k.slice(0, 10) <= '2026-12-08'));
+  assert.equal(immediate.at(-1), '2026-12-12|19:00-20:00');
   const delayed = { ...order, items: [{ ...order.items[0], saleMode: 'DELAYED', pickupWindowStart: '2026-12-01', pickupWindowEnd: '2026-12-20' }] };
   const keys = pickupSlotKeys(delayed, 'DELAYED:2026-12-01:2026-12-20', '2026-11-01', '00:00');
   assert.deepEqual([...new Set(keys.map(k => k.slice(0, 10)))], ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);

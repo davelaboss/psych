@@ -1166,6 +1166,7 @@ async function setupPickupScheduler(order, access) {
     target.innerHTML = `<h2>Retiro</h2>
       <p>Hora de Paraguay. Nuevos turnos de una hora.</p>
       <p>Para agendar cada artículo inmediato, Admin debe confirmar el pago total. Para un artículo de retiro posterior, debe confirmar la seña acordada; el saldo se paga antes de retirarlo. Cuando Admin confirma el pago total acordado y verificado del pedido, todos sus artículos quedan habilitados. Subir un comprobante no habilita el agendamiento.</p>
+      ${customerCoordinatedPickupMarkup(data.coordinated)}
       <div class="pickup-fulfillment-list">
         ${(data.fulfillments || []).map((part, index) => {
           const appointment = part.appointment?.status === 'SCHEDULED' ? part.appointment : null;
@@ -1173,6 +1174,7 @@ async function setupPickupScheduler(order, access) {
           const formId = `pickup-scheduler-form-${index}`;
           return `<section class="pickup-fulfillment-card">
             <h3>${escapeHtml(part.timingLabel)}</h3>
+            ${part.timingKey === 'IMMEDIATE' ? '<p>Disponibilidad habitual hasta el 12 de diciembre de 2026.</p>' : ''}
             <p>Artículos: ${(part.items || []).map(item => escapeHtml(orderItemLabel(item))).join(', ')}</p>
             ${appointment ? `<p><strong>Horario confirmado:</strong> ${escapeHtml(current)}</p>` : ''}
             ${appointment ? `<p>Artículos agendados: ${(part.items || []).filter(item => appointment.itemIds == null || appointment.itemIds.includes(item.productId)).map(item => escapeHtml(orderItemLabel(item))).join(', ')}. El horario existente se conserva.</p>` : ''}
@@ -1188,10 +1190,11 @@ async function setupPickupScheduler(order, access) {
               </label>
               <button class="primary-action" type="submit">${appointment ? 'Cambiar retiro' : 'Agendar retiro'}</button>
               <p class="form-error" role="alert" hidden></p>
-            </form>` : `<p>${part.status === 'CANCELLED' ? 'Pedido cancelado.' : 'No hay artículos habilitados para un nuevo retiro. Revisá la confirmación del pago y si la reserva sigue activa.'}</p>`}
+            </form>` : `<p>${part.status === 'CANCELLED' ? 'Pedido cancelado.' : part.itemIds?.length && data.coordinated?.appointments?.length ? 'Consultá los retiros coordinados arriba.' : 'No hay artículos habilitados para un nuevo retiro. Revisá la confirmación del pago y si la reserva sigue activa.'}</p>`}
           </section>`;
         }).join('')}
       </div>`;
+    bindCustomerCoordinatedPickup(target, data.coordinated, order, access);
     target.querySelectorAll('[data-pickup-timing-key]').forEach(form => {
       form.addEventListener('submit', async event => {
         event.preventDefault();
@@ -1222,6 +1225,55 @@ async function setupPickupScheduler(order, access) {
   } catch (error) {
     target.innerHTML = `<h2>Retiro</h2><p>${escapeHtml(error instanceof TypeError || error instanceof SyntaxError ? 'No se pudieron cargar los horarios. Intenta de nuevo.' : error.message)}</p>`;
   }
+}
+
+function customerCoordinatedPickupMarkup(coordinated) {
+  if (!coordinated) return '';
+  const { appointments, option } = coordinated;
+  const slots = option?.slots.filter(slot => slot.remaining > 0 || slot.selected) || [];
+  return `${appointments.map(appointment => `<section class="pickup-fulfillment-card">
+    <h3>Retiro coordinado</h3>
+    <p><strong>Horario confirmado:</strong> ${escapeHtml(appointment.slotKey.replace('|', ' · '))}</p>
+    <p>Artículos: ${appointment.items.map(item => escapeHtml(orderItemLabel(item))).join(', ')}</p>
+    ${appointment.ownerException ? '<p><strong>Excepción de horario autorizada por el propietario.</strong></p>' : ''}
+    ${appointment.ownerManaged ? '<p>Contactá a Admin si necesitás cambiar este retiro.</p>' : ''}
+    </section>`).join('')}
+    ${slots.length ? `<section class="pickup-fulfillment-card"><h3>Retirar todos los artículos juntos</h3>
+      <p>Los horarios empiezan en la fecha en que todos los artículos están disponibles.</p>
+      <form data-customer-coordinated-pickup><label>Horario<select name="slotKey" required>
+        <option value="">Seleccioná fecha y horario</option>${slots.map(slot =>
+        `<option value="${escapeHtml(slot.key)}"${slot.selected ? ' selected' : ''}>${escapeHtml(slot.key.replace('|', ' · '))} · ${slot.remaining} lugar(es)</option>`).join('')}
+      </select></label><button class="primary-action" type="submit">${option.appointment ? 'Cambiar retiro conjunto' : 'Agendar retiro conjunto'}</button>
+      <p class="form-error" role="alert" hidden></p></form></section>` : ''}`;
+}
+
+function bindCustomerCoordinatedPickup(target, coordinated, order, access) {
+  const form = target.querySelector('[data-customer-coordinated-pickup]');
+  if (!form || !coordinated?.option) return;
+  const { appointment, revisions } = coordinated.option;
+  let newId;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    const error = form.querySelector('.form-error');
+    if (button.disabled) return;
+    button.disabled = true;
+    error.hidden = true;
+    try {
+      const response = await fetch('/api/orders/pickup', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'coordinate', orderId: order.id, access, revisions,
+          id: appointment ? appointment.timingKey.split(':')[1] : (newId ??= crypto.randomUUID()),
+          slotKey: new FormData(form).get('slotKey') }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No se pudo agendar el retiro.');
+      await setupPickupScheduler(order, access);
+    } catch (problem) {
+      error.textContent = problem instanceof TypeError || problem instanceof SyntaxError ?
+        'No se pudo agendar el retiro. Intenta de nuevo.' : problem.message;
+      error.hidden = false;
+      button.disabled = false;
+    }
+  });
 }
 
 

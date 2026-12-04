@@ -5,6 +5,8 @@ import { deriveOrderFulfillmentParts, orderFulfillmentPart, SCHEDULABLE_ORDER_ST
 import { queueOrderNotifications } from './seller-notifications.mjs';
 import { readItemPaymentDecisions } from './item-payment-decisions.mjs';
 import {isOwnerRetainedOrder} from './owner-retention-core.mjs';
+import { appointmentItems, isCoordinatedPickup, isPickupException, pickupTime, pickupVisitSql } from './pickup-appointment.mjs';
+import { pickupBaseRanges, validPickupDate } from './pickup-calendar.mjs';
 
 const conflict = message => Object.assign(new Error(message), { status: 409 });
 const windows = PICKUP_RULES.mainPickup;
@@ -17,17 +19,20 @@ const addDay = value => new Date(dateAt(value).getTime() + 86400000).toISOString
 
 // Ignore cancelled/completed orders and expired holds in capacity and agendas.
 // Expiration remains passive: no reservation, payment or inventory writes here.
-const activeOrderSql = alias => `${alias}.order_snapshot->>'status' IN (${SCHEDULABLE_ORDER_STATUSES.map(status => `'${status}'`).join(',')})
+export const activeOrderSql = alias => `${alias}.order_snapshot->>'status' IN (${SCHEDULABLE_ORDER_STATUSES.map(status => `'${status}'`).join(',')})
   AND COALESCE(${alias}.order_snapshot->>'reservationState','') <> 'EXPIRED'
   AND (${alias}.committed_at IS NOT NULL OR ${alias}.expires_at IS NULL OR ${alias}.expires_at>clock_timestamp())`;
 
-const appointmentJson = row => row ? {
+export const appointmentJson = row => row ? {
   timingKey: row.timing_key,
-  slotKey: row.slot_key,
+  slotKey: pickupTime(row.slot_key),
   status: row.status,
   revision: row.revision,
   itemIds: row.item_ids ?? null,
   updatedAt: new Date(row.updated_at).getTime(),
+  ...(isCoordinatedPickup(row.timing_key) ? {
+    ownerManaged: row.changed_by === 'ADMIN', ownerException: isPickupException(row.slot_key),
+  } : {}),
 } : null;
 
 export function pickupEligible(order, timingKey) {
@@ -37,24 +42,33 @@ export function pickupEligible(order, timingKey) {
 }
 
 export function pickupSlotKeys(order, timingKey, today, currentTime, decisions = []) {
+  const part = orderFulfillmentPart(order, timingKey, decisions);
+  return part?.schedulingEligible ? normalPickupSlotKeys(part.items, today, currentTime) : [];
+}
+
+export function itemPickupWindow(item) {
+  const delayed = String(item.saleMode || '').trim().toUpperCase() === 'DELAYED';
+  const originalStart = [item.pickupWindowStart, item.pickupAvailableDate].find(validPickupDate);
+  const startDate = delayed && (!originalStart || originalStart < PICKUP_RULES.delayedPickup.earlyStartDate) ?
+    PICKUP_RULES.delayedPickup.startDate : originalStart || windows.startDate;
+  const endDate = validPickupDate(item.pickupWindowEnd) ? item.pickupWindowEnd : windows.endDate;
+  return { startDate: [startDate, windows.startDate].sort().at(-1), endDate: [endDate, windows.endDate].sort()[0] };
+}
+
+export function sharedPickupWindow(items) {
+  const ranges = items.map(itemPickupWindow);
+  return { startDate: ranges.map(range => range.startDate).sort().at(-1),
+    endDate: ranges.map(range => range.endDate).sort()[0] };
+}
+
+export function normalPickupSlotKeys(items, today, currentTime) {
   const now = new Date();
   today ??= todayLocal(now);
   currentTime ??= timeLocal(now);
-  const part = orderFulfillmentPart(order, timingKey, decisions);
-  if (!part?.schedulingEligible) return [];
-  const delayed = timingKey !== 'IMMEDIATE';
-  const start = delayed
-    ? [part.pickupWindow?.startDate, PICKUP_RULES.delayedPickup.startDate].filter(Boolean).sort().at(-1)
-    : windows.startDate;
-  const end = delayed
-    ? [part.pickupWindow?.endDate, PICKUP_RULES.delayedPickup.endDate].filter(Boolean).sort()[0]
-    : windows.endDate;
+  const { startDate, endDate } = sharedPickupWindow(items);
   const result = [];
-  for (let day = start; day <= end; day = addDay(day)) {
-    if (day < today) continue;
-    const weekday = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][dateAt(day).getUTCDay()];
-    const times = PICKUP_RULES.exceptions[day] || windows[weekday] || [];
-    for (const [from, to] of times) {
+  for (let day = startDate > today ? startDate : today; startDate && day <= endDate; day = addDay(day)) {
+    for (const [from, to] of pickupBaseRanges(day)) {
       for (let hour = Number(from.slice(0, 2)); hour < Number(to.slice(0, 2)); hour++) {
         const startTime = `${String(hour).padStart(2, '0')}:00`;
         const endTime = `${String(hour + 1).padStart(2, '0')}:00`;
@@ -68,22 +82,27 @@ export function pickupSlotKeys(order, timingKey, today, currentTime, decisions =
 
 export async function pickupAvailability(order, timingKey, appointment = null, decisions = []) {
   const keys = pickupSlotKeys(order, timingKey, undefined, undefined, decisions);
+  return availablePickupSlots(keys, order.id, [timingKey], appointment);
+}
+
+export async function availablePickupSlots(keys, orderId, excludedTimingKeys, appointment = null) {
   if (!keys.length) return [];
   // Half-day appointments occupy every hourly slot they overlap. Excluding this
   // timing part also lets its buyer replace a legacy window when it is full.
-  const { rows } = await database().pool.query(`SELECT candidate.slot_key, count(a.order_id)::int AS occupied,
+  const { rows } = await database().pool.query(`SELECT candidate.slot_key, count(DISTINCT ${pickupVisitSql('a')}) FILTER (WHERE a.order_id IS NOT NULL)::int AS occupied,
     EXISTS(SELECT 1 FROM pickup_blackouts b
       WHERE b.pickup_date=split_part(candidate.slot_key,'|',1)::date
         AND b.start_time<split_part(split_part(candidate.slot_key,'|',2),'-',2)::time
         AND b.end_time>split_part(split_part(candidate.slot_key,'|',2),'-',1)::time) AS blocked
     FROM unnest($1::text[]) AS candidate(slot_key)
     LEFT JOIN pickup_appointments a ON a.status='SCHEDULED'
-      AND EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=a.order_id AND ${activeOrderSql('c')})
+      AND (a.timing_key LIKE 'COORDINATED:%' AND a.changed_by='ADMIN' OR
+        EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=a.order_id AND ${activeOrderSql('c')}))
       AND split_part(a.slot_key,'|',1)=split_part(candidate.slot_key,'|',1)
       AND split_part(split_part(a.slot_key,'|',2),'-',1)<split_part(split_part(candidate.slot_key,'|',2),'-',2)
       AND split_part(split_part(a.slot_key,'|',2),'-',2)>split_part(split_part(candidate.slot_key,'|',2),'-',1)
-      AND NOT (a.order_id=$2 AND a.timing_key=$3)
-    GROUP BY candidate.slot_key`, [keys, order.id, timingKey]);
+      AND NOT (a.order_id=$2 AND a.timing_key=ANY($3::text[]))
+    GROUP BY candidate.slot_key`, [keys, orderId, excludedTimingKeys]);
   const counts = new Map(rows.map(row => [row.slot_key, Number(row.occupied)]));
   const blocked = new Set(rows.filter(row => row.blocked).map(row => row.slot_key));
   return keys.filter(key => !blocked.has(key)).map(key => ({ key, remaining: Math.max(0, PICKUP_RULES.defaultCapacityPerWindow - (counts.get(key) || 0)),
@@ -105,12 +124,17 @@ export async function pickupFulfillments(order) {
   const decisions = await readItemPaymentDecisions(order.id);
   const appointments = new Map((await getPickupAppointments(order.id))
     .map(appointment => [appointment.timingKey, appointment]));
+  const coordinatedIds = new Set([...appointments.values()].filter(appointment =>
+    appointment.status === 'SCHEDULED' && isCoordinatedPickup(appointment.timingKey)).flatMap(appointment => appointment.itemIds));
   const writesPaused = await pickupWritesPaused();
   return Promise.all(deriveOrderFulfillmentParts(order, decisions).map(async part => {
     const appointment = appointments.get(part.timingKey) || null;
+    const schedulableItemIds = part.schedulableItemIds.filter(id => !coordinatedIds.has(id));
     return {
       ...part,
       appointment,
+      schedulableItemIds,
+      schedulingEligible: schedulableItemIds.length > 0,
       writesPaused,
       slots: writesPaused ? [] : await pickupAvailability(order, part.timingKey, appointment, decisions),
     };
@@ -149,6 +173,9 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
         new Set(membership).size !== membership.length || membership.some(id => !part.schedulableItemIds.includes(id)))) {
       throw conflict('Seleccioná únicamente artículos con el pago requerido confirmado y asignado por Admin.');
     }
+    if (slotKey != null && (await client.query(`SELECT 1 FROM pickup_appointments
+      WHERE order_id=$1 AND status='SCHEDULED' AND timing_key LIKE 'COORDINATED:%' AND item_ids && $2::text[]`,
+    [orderId, membership])).rows.length) throw conflict('Esos artículos ya tienen un retiro coordinado.');
     const sameMembership = existing?.item_ids == null ? itemIds === undefined :
       Array.isArray(membership) && [...existing.item_ids].sort().join('\0') === [...membership].sort().join('\0');
     if (slotKey === oldKey && sameMembership) return appointmentJson(existing);
@@ -176,9 +203,10 @@ export async function changePickup({ orderId, timingKey, slotKey, actor, itemIds
           AND end_time>split_part(split_part($1,'|',2),'-',1)::time LIMIT 1`, [slotKey])).rows.length;
       if (blocked) throw conflict('Este horario está bloqueado. Elegí otro.');
       await client.query('INSERT INTO pickup_windows(slot_key) VALUES($1) ON CONFLICT DO NOTHING', [slotKey]);
-      const occupied = Number((await client.query(`SELECT count(*)::int AS count FROM pickup_appointments
+      const occupied = Number((await client.query(`SELECT count(DISTINCT ${pickupVisitSql('pickup_appointments')})::int AS count FROM pickup_appointments
         WHERE status='SCHEDULED' AND split_part(slot_key,'|',1)=split_part($1,'|',1)
-          AND EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=pickup_appointments.order_id AND ${activeOrderSql('c')})
+          AND (timing_key LIKE 'COORDINATED:%' AND changed_by='ADMIN' OR
+            EXISTS (SELECT 1 FROM checkout_attempts c WHERE c.order_id=pickup_appointments.order_id AND ${activeOrderSql('c')}))
           AND split_part(split_part(slot_key,'|',2),'-',1)<split_part(split_part($1,'|',2),'-',2)
           AND split_part(split_part(slot_key,'|',2),'-',2)>split_part(split_part($1,'|',2),'-',1)
           AND NOT (order_id=$2 AND timing_key=$3)`, [slotKey, orderId, normalizedTimingKey])).rows[0].count);
@@ -208,15 +236,17 @@ export async function listUpcomingPickups({ client = database().pool, now = new 
         AND b.start_time<split_part(split_part(a.slot_key,'|',2),'-',2)::time
         AND b.end_time>split_part(split_part(a.slot_key,'|',2),'-',1)::time) AS needs_reschedule
     FROM pickup_appointments a JOIN checkout_attempts c ON c.order_id=a.order_id
-    WHERE a.status='SCHEDULED' AND ${activeOrderSql('c')} AND (split_part(a.slot_key,'|',1)>$1
+    WHERE a.status='SCHEDULED' AND (a.timing_key LIKE 'COORDINATED:%' AND a.changed_by='ADMIN' OR ${activeOrderSql('c')}) AND (split_part(a.slot_key,'|',1)>$1
       OR (split_part(a.slot_key,'|',1)=$1 AND split_part(split_part(a.slot_key,'|',2),'-',2)>$2))
     ORDER BY a.slot_key, a.order_id, a.timing_key`, [todayLocal(now), timeLocal(now)]);
   return rows.map(row => {
     const part = orderFulfillmentPart(row.order_snapshot, row.timing_key);
-    const members = (part?.items || []).filter(item => row.item_ids == null || row.item_ids.includes(item.productId));
-    return { slotKey: row.slot_key, orderId: row.order_id, timingKey: row.timing_key,
-      needsReschedule: Boolean(row.needs_reschedule),
-      timingLabel: part?.timingLabel || row.timing_key,
+    const members = appointmentItems(row.order_snapshot, row.timing_key, row.item_ids);
+    const ownerException = isPickupException(row.slot_key);
+    return { slotKey: pickupTime(row.slot_key), orderId: row.order_id, timingKey: row.timing_key,
+      ...(isCoordinatedPickup(row.timing_key) ? { coordinationKey: row.timing_key, ownerException } : {}),
+      needsReschedule: Boolean(row.needs_reschedule) && !ownerException,
+      timingLabel: part?.timingLabel || (ownerException ? 'Excepción autorizada por el propietario' : 'Retiro coordinado'),
       buyer: row.order_snapshot.buyer?.name || '',
       buyerPhone: row.order_snapshot.buyer?.phone || '',
       items: members.map(item => ({ productId: item.productId,

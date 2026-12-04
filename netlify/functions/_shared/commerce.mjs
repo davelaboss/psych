@@ -23,7 +23,7 @@ export const PICKUP_RULES = Object.freeze({
 
   mainPickup: {
     startDate: '2026-10-01',
-    endDate: '2026-12-08',
+    endDate: '2026-12-12',
 
     monday: [
       ['08:00', '20:00'],
@@ -68,6 +68,7 @@ export const PICKUP_RULES = Object.freeze({
   },
 
   delayedPickup: {
+    earlyStartDate: '2026-12-06',
     startDate: '2026-12-09',
     endDate: '2026-12-12',
     mode: 'OPEN_DAY',
@@ -581,6 +582,7 @@ export {
   refreshOrderReservation,
 } from './inventory-database.mjs';
 import {
+  getOrderSnapshot,
   listOrderSnapshots,
   readCommittedInventory,
   readFulfillmentDeliveryRows,
@@ -607,10 +609,11 @@ export async function getOrder(orderId) { return withPaymentState(await readReco
 
 export async function getAuthorizedOrder(
   orderId,
-  accessToken
+  accessToken,
+  { readOnly = false } = {}
 ) {
   const order =
-    await getOrder(orderId);
+    readOnly ? await getOrderSnapshot(orderId) : await getOrder(orderId);
 
   if (!order) {
     return null;

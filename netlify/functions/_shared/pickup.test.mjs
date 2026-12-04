@@ -46,10 +46,12 @@ for (const [weekday, day, expected] of [
   assert.deepEqual(keys.filter(key => key.startsWith(`${day}|`)), expected.map(time => `${day}|${time}`));
 });
 
-test('December 8 opens 08–20 while the immediate end date remains unchanged', () => {
+test('December 8 keeps 08–20 and immediate pickup continues through December 12', () => {
   const keys = pickupSlotKeys(paidImmediate(), 'IMMEDIATE', '2026-12-08', '00:00');
-  assert.deepEqual(keys, hourly(8, 20).map(time => `2026-12-08|${time}`));
-  assert.deepEqual(pickupSlotKeys(paidImmediate(), 'IMMEDIATE', '2026-12-09', '00:00'), []);
+  assert.deepEqual(keys.filter(key => key.startsWith('2026-12-08|')), hourly(8, 20).map(time => `2026-12-08|${time}`));
+  assert.deepEqual([...new Set(keys.map(key => key.split('|')[0]))],
+    ['2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);
+  assert.deepEqual(pickupSlotKeys(paidImmediate(), 'IMMEDIATE', '2026-12-13', '00:00'), []);
 });
 
 test('delayed eligibility and order-specific date boundaries remain unchanged', () => {
