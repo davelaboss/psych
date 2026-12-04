@@ -185,7 +185,7 @@ test('simultaneous hourly requests cannot exceed four overlapping appointments',
   assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
   assert.ok(attempts.filter(r => r.status === 'rejected').every(r => r.reason.status === 409));
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM pickup_appointments WHERE status='SCHEDULED'")).rows[0].n, 4);
-  assert.equal((await notices()).length, 2);
+  assert.equal((await notices()).length, 1);
 });
 
 test('different overlapping legacy/hourly keys share the date lock', { skip: !connectionString }, async () => {
@@ -198,14 +198,14 @@ test('different overlapping legacy/hourly keys share the date lock', { skip: !co
   ]);
   assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(attempts.find(r => r.status === 'rejected').reason.status, 409);
-  assert.equal((await notices()).length, 2);
+  assert.equal((await notices()).length, 1);
 });
 
-test('simultaneous retries of one appointment produce one revision and exactly two messages', { skip: !connectionString }, async () => {
+test('simultaneous retries of one appointment produce one revision and exactly one notice', { skip: !connectionString }, async () => {
   const buyer = await fixture();
   const attempts = await Promise.all(Array.from({ length: 6 }, () => change(buyer, hourly)));
   assert.ok(attempts.every(a => a.revision === 1 && a.slotKey === hourly));
-  assert.equal((await notices()).length, 2);
+  assert.equal((await notices()).length, 1);
 });
 
 test('independent owner edits cannot move the same Item into two coordinated visits', { skip: !connectionString }, async () => {
@@ -219,7 +219,7 @@ test('independent owner edits cannot move the same Item into two coordinated vis
   const { rows } = await pool.query('SELECT status,revision,slot_key FROM pickup_appointments WHERE order_id=$1 ORDER BY status', [orderId]);
   assert.deepEqual(rows.map(row => [row.status, row.revision]), [['CANCELLED', 2], ['SCHEDULED', 1]]);
   assert.match(rows[1].slot_key, /OWNER_EXCEPTION$/);
-  assert.equal((await notices()).length, 2);
+  assert.equal((await notices()).length, 1);
 });
 
 test('independent allocation requests cannot spend the same confirmed payment twice', { skip: !connectionString }, async () => {
@@ -241,10 +241,10 @@ test('opposite date moves commit without deadlocks and preserve both appointment
   const results = await Promise.all([change(first, next), change(second, hourly)]);
   assert.deepEqual(results.map(a => a.slotKey), [next, hourly]);
   assert.ok(results.every(a => a.revision === 2));
-  assert.equal((await notices()).length, 4);
+  assert.equal((await notices()).length, 2);
 });
 
-test('independent notification workers claim each ready/agenda email once', { skip: !connectionString }, async () => {
+test('independent notification workers claim the ordinary pickup notice once', { skip: !connectionString }, async () => {
   const buyer = await fixture();
   await change(buyer, hourly);
   const calls = [];
@@ -253,8 +253,8 @@ test('independent notification workers claim each ready/agenda email once', { sk
     return new Response(JSON.stringify({ id: 'mock-id' }));
   };
   await Promise.all([drainSellerNotifications(4), drainSellerNotifications(4), drainSellerNotifications(4)]);
-  assert.equal(calls.length, 2);
-  assert.equal(new Set(calls.map(c => c.key)).size, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].subject, 'Retiro agendado · ' + buyer);
   assert.ok(calls.every(c => c.to.length === 1 && c.to[0] === 'seller@example.com'));
   assert.ok((await notices()).every(row => row.status === 'SENT' && row.attempts === 1));
 });
@@ -274,7 +274,7 @@ test('fully paid mixed order concurrently schedules both timing groups without a
   assert.equal((await pool.query('SELECT * FROM pickup_appointments WHERE order_id=$1',[id])).rows.length,2);
   assert.equal((await pool.query('SELECT * FROM item_payment_decisions WHERE order_id=$1',[id])).rows.length,0);
   assert.deepEqual((await pool.query('SELECT order_snapshot FROM checkout_attempts WHERE order_id=$1',[id])).rows[0].order_snapshot,stored);
-  assert.equal((await notices()).length,4);
+  assert.equal((await notices()).length,2);
 });
 
 test('full-order recognition does not weaken concurrent allocation overspend protection', {skip:!connectionString},async()=>{
