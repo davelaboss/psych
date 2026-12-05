@@ -379,7 +379,7 @@ test('Pedidos separates physical pickup from balance and receipt follow-up', () 
 test('personal retention stays read-only and appears only in Todos across all six filters', async () => {
   const s = scenario();
   const retained = { ...order('VM-2026-514DA2AA', 'PAYMENT_CONFIRMED'),
-    fullyDelivered: false, remainingBalancePYG: 0,
+    fullyDelivered: false, paidAmountPYG: 95000, remainingBalancePYG: 0,
     ownerRetention: { kind: 'NO_CASH_OWNER_RETENTION',
       correctionId: 'owner-retention-VM-2026-514DA2AA-v1' } };
   s.state.orders = [retained];
@@ -388,6 +388,8 @@ test('personal retention stays read-only and appears only in Todos across all si
     s.node(`[data-admin-order-filter="${filter}"]`).fire('click');
     assert.equal(Boolean(s.node('[data-admin-open="VM-2026-514DA2AA"]')), filter === 'ALL', filter);
   }
+  assert.match(s.target.innerHTML, /Retención personal — sin dinero ni entrega/);
+  assert.doesNotMatch(s.target.innerHTML, /Pagado:|Saldo:|Entrega completa|Entrega parcial/);
   s.respond(async () => json({ order: retained }));
   await s.node('[data-admin-open="VM-2026-514DA2AA"]').fire('click');
   await tick();

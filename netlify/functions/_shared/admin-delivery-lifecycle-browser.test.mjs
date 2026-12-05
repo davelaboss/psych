@@ -11,6 +11,7 @@ import { createFulfillmentBatchesHandler } from '../admin-fulfillment-batches.mj
 import { adminAuthorized, jsonResponse } from './commerce.mjs';
 import { deriveOrderFulfillmentParts } from './order-fulfillments.mjs';
 import { normalizeProductId, orderItems } from './fulfillment-batches-core.mjs';
+import { isOwnerRetainedOrder } from './owner-retention-core.mjs';
 import { readDeliveredPickupItems } from './pickup-appointment.mjs';
 import { listFulfillmentBatches } from './fulfillment-batches.mjs';
 import { changePickup, pickupFulfillments } from './pickup.mjs';
@@ -144,7 +145,7 @@ for (const [view, viewport] of [
   const original = await business();
 
   // Replace the external blob list with the actual relational checkout snapshots.
-  const sandbox = { adminAuthorized, jsonResponse, randomUUID, normalizeProductId, orderItems, readDeliveredPickupItems,
+  const sandbox = { adminAuthorized, jsonResponse, randomUUID, normalizeProductId, orderItems, isOwnerRetainedOrder, readDeliveredPickupItems,
     database: () => ({ pool }), listOrders: async () => (await listOrderSnapshots()).map(order => withPaymentState(order)) };
   runInNewContext(`${ordersEndpoint}\n;globalThis.handleOrders = handler;`, sandbox);
   const browser = await chromium.launch();

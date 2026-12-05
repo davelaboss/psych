@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { jsonResponse } from './commerce.mjs';
 import { normalizeProductId, orderItems } from './fulfillment-batches-core.mjs';
+import { isOwnerRetainedOrder, RETENTION_CORRECTION, RETENTION_KIND, RETENTION_ORDER } from './owner-retention-core.mjs';
 import { readDeliveredPickupItems } from './pickup-appointment.mjs';
 
 const endpoint = (await readFile(new URL('../admin-orders.mjs', import.meta.url), 'utf8'))
@@ -21,7 +22,7 @@ test('delivery lookup failures return a safe explicit 503 with a unique logged r
   const before = JSON.stringify(orders), logs = [], calls = [];
   let failing = true, code = '08006';
   const context = {
-    randomUUID, jsonResponse, normalizeProductId, orderItems, readDeliveredPickupItems,
+    randomUUID, jsonResponse, normalizeProductId, orderItems, isOwnerRetainedOrder, readDeliveredPickupItems,
     adminAuthorized: async () => true,
     listOrders: async () => { calls.push('orders'); return orders; },
     database: () => ({ pool: { query: async sql => {
@@ -60,6 +61,43 @@ test('delivery lookup failures return a safe explicit 503 with a unique logged r
   assert.deepEqual(calls, ['orders', 'delivery', 'orders', 'delivery', 'orders', 'delivery']);
   assert.equal(logs.length, 2);
   assert.equal(JSON.stringify(orders), before);
+});
+
+test('order summaries expose only the confirmed retention marker and preserve historical amounts and delivery facts', async () => {
+  const retained = {
+    id: RETENTION_ORDER, status: 'PAYMENT_CONFIRMED', items: [{ productId: 'one', quantity: 1 }],
+    payments: [{ verificationStatus: 'CONFIRMED' }], paidAmountPYG: 95000, remainingBalancePYG: 0,
+    ownerRetention: { kind: RETENTION_KIND, correctionId: RETENTION_CORRECTION, approvalReference: 'private review evidence' },
+  };
+  const orders = [retained, { ...retained, id: 'another-order' }];
+  let current = orders;
+  const before = JSON.stringify(orders);
+  const context = {
+    randomUUID, jsonResponse, normalizeProductId, orderItems, isOwnerRetainedOrder, readDeliveredPickupItems,
+    adminAuthorized: async () => true,
+    listOrders: async () => current,
+    database: () => ({ pool: { query: async sql => {
+      assert.match(sql, /^SELECT\b/);
+      return { rows: [] };
+    } } }),
+  };
+  runInNewContext(endpoint + '\n;globalThis.handler = handler;', context);
+  const request = new Request('https://isolated.test/api/admin/orders');
+  const response = await context.handler(request);
+  assert.equal(response.status, 200);
+  const { orders: [retainedSummary, otherSummary] } = await response.json();
+  assert.deepEqual(retainedSummary.ownerRetention, { kind: RETENTION_KIND, correctionId: RETENTION_CORRECTION });
+  assert.equal(retainedSummary.status, retained.status);
+  assert.equal(retainedSummary.paidAmountPYG, retained.paidAmountPYG);
+  assert.equal(retainedSummary.remainingBalancePYG, retained.remainingBalancePYG);
+  assert.equal(retainedSummary.fullyDelivered, false);
+  assert.deepEqual(retainedSummary.deliveredProductIds, []);
+  assert.equal(Object.hasOwn(otherSummary, 'ownerRetention'), false);
+  assert.equal(JSON.stringify(orders), before);
+
+  current = [{ ...retained, ownerRetention: { ...retained.ownerRetention, correctionId: 'different-correction' } }];
+  const mismatched = await context.handler(request);
+  assert.equal(Object.hasOwn((await mismatched.json()).orders[0], 'ownerRetention'), false);
 });
 
 test('order listing awaits authorization and rejects unsupported methods before business reads', async () => {

@@ -5053,6 +5053,7 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
                 </div>
 
                 <div>
+                  ${adminIsOwnerRetention(order) ? '<strong>Retención personal — sin dinero ni entrega</strong>' : `
                   <span>
                     Total del pedido:
                     <strong>${adminMoney(order.totals?.totalPYG)}</strong>
@@ -5071,10 +5072,11 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
                   <span>
                     ${order.status === 'AWAITING_INITIAL_PAYMENT' && order.holdExpiresAt
                       ? `Esperando transferencia - reservado hasta ${adminEscape(adminOrderDeadline(order.holdExpiresAt))}`
-                      : adminIsOwnerRetention(order) ? 'Retención personal — sin dinero ni entrega' : adminStatus(order.status)}
+                      : adminStatus(order.status)}
                   </span>
                   ${order.fullyDelivered === true ? '<strong>Entrega completa</strong>'
                     : order.deliveredProductIds?.length ? '<strong>Entrega parcial</strong>' : ''}
+                  `}
                 </div>
 
                 <button

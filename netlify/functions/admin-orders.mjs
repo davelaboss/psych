@@ -5,6 +5,7 @@ import {
 } from './_shared/commerce.mjs';
 import { database } from './_shared/inventory-database.mjs';
 import { normalizeProductId, orderItems } from './_shared/fulfillment-batches-core.mjs';
+import { isOwnerRetainedOrder } from './_shared/owner-retention-core.mjs';
 import { readDeliveredPickupItems } from './_shared/pickup-appointment.mjs';
 import { randomUUID } from 'node:crypto';
 
@@ -73,6 +74,13 @@ export default async function handler(request) {
 
         status:
           order.status,
+
+        ...(isOwnerRetainedOrder(order) ? {
+          ownerRetention: {
+            kind: order.ownerRetention.kind,
+            correctionId: order.ownerRetention.correctionId,
+          },
+        } : {}),
 
         ...deliveries.get(order.id),
         hasPendingPayment: order.payments.some(payment => payment.verificationStatus === 'PENDING'),
