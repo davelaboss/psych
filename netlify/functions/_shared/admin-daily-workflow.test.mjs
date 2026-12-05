@@ -88,7 +88,7 @@ function scenario() {
     },
   };
   runInNewContext(`${source}\n;globalThis.api = { ADMIN_STATE, fetchAdminOrders, refreshAdminOrders,
-    renderAdminTab, renderOrdersTab, renderInventoryTab,
+    renderAdminTab, renderOrdersTab, renderInventoryTab, updateFulfillmentBatch,
     loadDashboard: async () => { renderAdminShell = () => {}; await loadAdminDashboard(); },
   };`, context);
   const api = context.api;
@@ -97,7 +97,7 @@ function scenario() {
     get activeElement() { return activeElement; },
     advance(ms) { now += ms; },
     respond(fn) { respond = fn; },
-    enter(tab) { api.ADMIN_STATE.activeTab = tab; api.renderAdminTab(); },
+    enter(tab) { const previous = api.ADMIN_STATE.activeTab; api.ADMIN_STATE.activeTab = tab; api.renderAdminTab(previous); },
     node(selector) { return target.querySelector(selector); },
   };
 }
@@ -120,6 +120,38 @@ test('entering Pedidos refreshes once, skips recent loads, and refreshes again a
   s.enter('inventory'); s.enter('orders');
   await tick();
   assert.equal(s.calls.filter(c => c.url === '/api/admin/orders').length, 2);
+});
+
+test('committed delivery supersedes an in-flight Pedidos snapshot and a late Planillas read', async () => {
+  const s = scenario();
+  let finishOldOrders, finishOldBatches, reads = 0;
+  const pending = order('PICKUP', 'PAID_IN_FULL');
+  const delivered = { ...pending, fullyDelivered: true, deliveredProductIds: ['one'] };
+  const batch = { fulfillmentBatchId: 'batch', status: 'DELIVERED', items: [{ orderId: pending.id, productId: 'one' }] };
+  s.respond((url, options) => {
+    if (url === '/api/admin/orders') {
+      reads++;
+      if (reads === 1) return new Promise(resolve => { finishOldOrders = resolve; });
+      return json({ orders: [delivered] });
+    }
+    if (url === '/api/admin/fulfillment-batches' && options?.method === 'POST') {
+      return json({ committed: true, changedBatches: [batch] });
+    }
+    return new Promise(resolve => { finishOldBatches = resolve; });
+  });
+  s.enter('buyer-sheets');
+  const older = s.refreshAdminOrders();
+  s.enter('orders');
+  const saving = s.updateFulfillmentBatch({ action: 'DELIVER', batchId: 'batch' });
+  await tick();
+  assert.equal(reads, 1);
+  finishOldBatches(json({ fulfillmentBatches: [] }));
+  finishOldOrders(json({ orders: [pending] }));
+  await Promise.all([older, saving]);
+  assert.equal(reads, 2);
+  assert.equal(s.state.fulfillmentBatches[0].status, 'DELIVERED');
+  assert.equal(s.state.orders[0].fullyDelivered, true);
+  assert.equal(s.node('[data-admin-open="PICKUP"]'), null);
 });
 
 test('initial dashboard order load records freshness so first entry does not fetch orders twice', async () => {
@@ -305,7 +337,7 @@ test('order search, state filters and open/close navigation still work after ref
   assert.equal(s.node('[data-admin-detail="NEW"]').hidden, true);
 });
 
-test('Pedidos hides only settled fully delivered orders in Activos and preserves all five other buttons', () => {
+test('Pedidos separates physical pickup from balance and receipt follow-up', () => {
   const s = scenario();
   const delivered = (id, status = 'PAYMENT_CONFIRMED', extra = {}) => ({
     ...order(id, status), fullyDelivered: true, remainingBalancePYG: 0,
@@ -327,15 +359,12 @@ test('Pedidos hides only settled fully delivered orders in Activos and preserves
   const before = JSON.stringify(s.state.orders);
   s.renderOrdersTab();
   const ids = () => s.target.querySelectorAll('[data-admin-open]').map(node => node.attrs['data-admin-open']);
-  assert.deepEqual(ids(), ['PARTIAL', 'UNPAID', 'BALANCE', 'UNPAID-CONFIRMED',
-    'RECEIPT', 'VERIFYING', 'FINAL-RECEIPT', 'PENDING-PAYMENT', 'UNKNOWN',
-    'MISSING-DELIVERY', 'MISSING-BALANCE']);
+  assert.deepEqual(ids(), ['PARTIAL', 'MISSING-DELIVERY']);
   assert.equal(s.target.querySelectorAll('[data-admin-order-filter]').length, 6);
   for (const [filter, expected] of [
-    ['WAITING', ['UNPAID', 'BALANCE']],
-    ['RECEIPT', ['RECEIPT', 'VERIFYING', 'FINAL-RECEIPT']],
-    ['PAID', ['DELIVERED', 'PICKED-UP', 'PARTIAL', 'UNPAID-CONFIRMED',
-      'PENDING-PAYMENT', 'MISSING-DELIVERY', 'MISSING-BALANCE']],
+    ['WAITING', ['UNPAID', 'BALANCE', 'UNPAID-CONFIRMED']],
+    ['RECEIPT', ['RECEIPT', 'VERIFYING', 'FINAL-RECEIPT', 'PENDING-PAYMENT']],
+    ['PAID', ['DELIVERED', 'PICKED-UP', 'PARTIAL', 'MISSING-DELIVERY', 'MISSING-BALANCE']],
     ['CANCELLED', ['CANCELLED']],
     ['ALL', s.state.orders.map(order => order.id)],
   ]) {

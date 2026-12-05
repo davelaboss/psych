@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import handler, { fullyDeliveredOrderIds } from '../admin-orders.mjs';
+import handler, { adminOrderDeliveries } from '../admin-orders.mjs';
 import { setInventoryDatabaseClientForTests } from './inventory-database.mjs';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { jsonResponse } from './commerce.mjs';
 import { normalizeProductId, orderItems } from './fulfillment-batches-core.mjs';
+import { readDeliveredPickupItems } from './pickup-appointment.mjs';
 
 const endpoint = (await readFile(new URL('../admin-orders.mjs', import.meta.url), 'utf8'))
   .replace(/^import\s[\s\S]*?from\s+['"][^'"]+['"];\r?\n/gm, '')
   .replace('export default async function handler', 'async function handler')
-  .replace('export async function fullyDeliveredOrderIds', 'async function fullyDeliveredOrderIds');
+  .replace('export async function adminOrderDeliveries', 'async function adminOrderDeliveries');
 
 test('delivery lookup failures return a safe explicit 503 with a unique logged reference and no orders', async () => {
   const orders = [{ id: 'SYNTHETIC', items: [{ productId: 'one', quantity: 1 }],
@@ -20,7 +21,7 @@ test('delivery lookup failures return a safe explicit 503 with a unique logged r
   const before = JSON.stringify(orders), logs = [], calls = [];
   let failing = true, code = '08006';
   const context = {
-    randomUUID, jsonResponse, normalizeProductId, orderItems,
+    randomUUID, jsonResponse, normalizeProductId, orderItems, readDeliveredPickupItems,
     adminAuthorized: async () => true,
     listOrders: async () => { calls.push('orders'); return orders; },
     database: () => ({ pool: { query: async sql => {
@@ -108,8 +109,15 @@ test('delivery summary reads every item assignment and current batch status with
       order('empty', []), order('malformed', [null]), { id: 'no-items' }];
     const before = JSON.stringify(orders);
     await db.exec('BEGIN READ ONLY');
-    assert.deepEqual([...await fullyDeliveredOrderIds(orders, db)], ['full', 'unpaid', 'cancelled']);
-    assert.deepEqual([...await fullyDeliveredOrderIds([], db)], []);
+    const results = await adminOrderDeliveries(orders, db);
+    assert.deepEqual([...results].filter(([, summary]) => summary.fullyDelivered).map(([id]) => id),
+      ['full', 'unpaid', 'cancelled']);
+    assert.deepEqual(results.get('full').deliveredProductIds, ['one', 'two']);
+    assert.deepEqual(results.get('partial'), { deliveredProductIds: ['one'], fullyDelivered: false });
+    assert.deepEqual(results.get('missing'), { deliveredProductIds: ['one'], fullyDelivered: false });
+    assert.deepEqual(results.get('merged'), { deliveredProductIds: [], fullyDelivered: false });
+    assert.deepEqual(results.get('malformed'), { deliveredProductIds: [], fullyDelivered: false });
+    assert.deepEqual([...await adminOrderDeliveries([], db)], []);
     assert.equal(JSON.stringify(orders), before);
     await db.exec('ROLLBACK');
   } finally {

@@ -5,25 +5,23 @@ import {
 } from './_shared/commerce.mjs';
 import { database } from './_shared/inventory-database.mjs';
 import { normalizeProductId, orderItems } from './_shared/fulfillment-batches-core.mjs';
+import { readDeliveredPickupItems } from './_shared/pickup-appointment.mjs';
 import { randomUUID } from 'node:crypto';
 
-export async function fullyDeliveredOrderIds(orders, client = database().pool) {
-  if (!orders.length) return new Set();
-  // Read existing assignments only: listing orders must not create or update batches.
-  const { rows } = await client.query(`SELECT membership.order_id, membership.product_id
-    FROM fulfillment_batch_items membership
-    JOIN fulfillment_batches batch USING (fulfillment_batch_id)
-    WHERE membership.order_id = ANY($1::text[])
-      AND batch.status = 'DELIVERED' AND batch.merged_into_batch_id IS NULL`,
-  [orders.map(order => order.id)]);
-  const delivered = new Set(rows.map(row => JSON.stringify([row.order_id, row.product_id])));
-  return new Set(orders.filter(order => {
+export async function adminOrderDeliveries(orders, client) {
+  if (!orders.length) return new Map();
+  // Listing orders only reads committed Planilla assignments, including historical deliveries.
+  const delivered = await readDeliveredPickupItems(client ?? database().pool, orders.map(order => order.id));
+  return new Map(orders.map(order => {
     const items = orderItems(order);
-    return items.length > 0 && items.every(item => {
-      const productId = normalizeProductId(item?.productId);
-      return productId && delivered.has(JSON.stringify([order.id, productId]));
-    });
-  }).map(order => order.id));
+    const assigned = delivered.get(order.id);
+    const deliveredProductIds = items.map(item => normalizeProductId(item?.productId))
+      .filter(productId => productId && assigned.has(productId));
+    return [order.id, {
+      deliveredProductIds,
+      fullyDelivered: items.length > 0 && deliveredProductIds.length === items.length,
+    }];
+  }));
 }
 
 
@@ -44,9 +42,9 @@ export default async function handler(request) {
 
   const orders =
     await listOrders();
-  let deliveredOrderIds;
+  let deliveries;
   try {
-    deliveredOrderIds = await fullyDeliveredOrderIds(orders);
+    deliveries = await adminOrderDeliveries(orders);
   } catch (error) {
     const errorReference = `PEDIDOS-${randomUUID()}`;
     console.error('ADMIN_ORDERS_DELIVERY_LOOKUP_FAILED', {
@@ -76,7 +74,7 @@ export default async function handler(request) {
         status:
           order.status,
 
-        fullyDelivered: deliveredOrderIds.has(order.id),
+        ...deliveries.get(order.id),
         hasPendingPayment: order.payments.some(payment => payment.verificationStatus === 'PENDING'),
 
         holdExpiresAt:
