@@ -46,7 +46,7 @@ function scenario(batches, { confirm = true, respond } = {}) {
   }));
   const api = context.api;
   Object.assign(api.ADMIN_STATE, {
-    token: 'synthetic-token', fulfillmentBatches: structuredClone(batches),
+    token: 'synthetic-token', activeTab: 'buyer-sheets', fulfillmentBatches: structuredClone(batches),
     orders: [{ id: 'VM-TEST', payments: [{ amount: 1 }], pickup: 'unchanged' }],
     inventory: [{ quantityRemaining: 2 }], buyerGroups: [{ id: 'buyer-1' }],
   });

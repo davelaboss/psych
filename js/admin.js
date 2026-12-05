@@ -10,6 +10,8 @@ const ADMIN_STATE = {
   ordersError: '',
   buyerGroups: [],
   fulfillmentBatches: [],
+  fulfillmentRequest: null,
+  fulfillmentError: false,
   fulfillmentFilter: 'OPEN',
   fulfillmentPreparing: false,
   inventory: [],
@@ -284,8 +286,8 @@ async function fetchAdminOrders(
 }
 
 
-async function refreshAdminOrders({ ifStale = false } = {}) {
-  if (ADMIN_STATE.ordersRequest?.token === ADMIN_STATE.token) {
+async function refreshAdminOrders({ ifStale = false, afterDelivery = false } = {}) {
+  if (!afterDelivery && ADMIN_STATE.ordersRequest?.token === ADMIN_STATE.token) {
     return ADMIN_STATE.ordersRequest.promise.catch(() => {});
   }
   // A recent dashboard/action load also counts; this check schedules no work.
@@ -691,12 +693,13 @@ function renderAdminShell() {
         button.addEventListener(
           'click',
           function () {
+            const previousTab = ADMIN_STATE.activeTab;
             ADMIN_STATE.activeTab =
               button.getAttribute(
                 'data-admin-tab'
               ) || 'overview';
 
-            renderAdminTab();
+            renderAdminTab(previousTab);
           }
         );
       }
@@ -753,7 +756,7 @@ function adminTabButton(
 }
 
 
-function renderAdminTab() {
+function renderAdminTab(previousTab) {
   document
     .querySelectorAll(
       '[data-admin-tab]'
@@ -780,7 +783,7 @@ function renderAdminTab() {
     'orders'
   ) {
     renderOrdersTab();
-    refreshAdminOrders({ ifStale: true });
+    refreshAdminOrders({ ifStale: previousTab !== 'buyer-sheets' });
     return;
   }
 
@@ -821,6 +824,7 @@ function renderAdminTab() {
     'buyer-sheets'
   ) {
     renderBuyerSheetsTab();
+    if (previousTab) refreshFulfillmentBatches();
     return;
   }
 
@@ -4625,6 +4629,7 @@ function renderFulfillmentBatchSheet(batch, printable = printableFulfillmentBatc
 
 
 function renderBuyerSheetsTab() {
+  if (ADMIN_STATE.activeTab !== 'buyer-sheets') return;
   const target = document.getElementById('admin-tab-content');
   const printable = printableFulfillmentBatches();
   const matching = fulfillmentBatchesForFilter();
@@ -4640,6 +4645,7 @@ function renderBuyerSheetsTab() {
         <strong aria-live="polite">${matching.length} planilla${matching.length === 1 ? '' : 's'}</strong>
       </div>
 
+      ${ADMIN_STATE.fulfillmentError ? '<p class="form-error" role="alert">No se pudieron actualizar las planillas. Volvé a abrir Planillas para reintentar.</p>' : ''}
       <div class="fulfillment-batch-actions">
         <label class="fulfillment-combine-control">
           <span>Estado de las planillas</span>
@@ -4724,6 +4730,37 @@ function fulfillmentBatchById(batchId) {
 }
 
 
+function setAdminFulfillmentBatches(batches) {
+  ADMIN_STATE.fulfillmentBatches = batches;
+  const printableCount = batches.filter(batch => !batch.mergedIntoBatchId && batch.items.length > 0).length;
+  const badge = document.querySelector('[data-admin-tab="buyer-sheets"] span');
+  if (badge) badge.textContent = String(printableCount);
+}
+
+
+async function refreshFulfillmentBatches() {
+  if (ADMIN_STATE.fulfillmentRequest) return;
+  const request = { token: ADMIN_STATE.token };
+  ADMIN_STATE.fulfillmentRequest = request;
+  try {
+    const batches = await fetchFulfillmentBatches();
+    if (ADMIN_STATE.fulfillmentRequest === request && ADMIN_STATE.token === request.token) {
+      ADMIN_STATE.fulfillmentError = false;
+      setAdminFulfillmentBatches(batches);
+    }
+  } catch {
+    if (ADMIN_STATE.fulfillmentRequest === request && ADMIN_STATE.token === request.token) {
+      ADMIN_STATE.fulfillmentError = true;
+    }
+  } finally {
+    if (ADMIN_STATE.fulfillmentRequest === request) {
+      ADMIN_STATE.fulfillmentRequest = null;
+      if (ADMIN_STATE.token === request.token) renderBuyerSheetsTab();
+    }
+  }
+}
+
+
 async function updateFulfillmentBatch(payload) {
   const result = await adminFetch('/api/admin/fulfillment-batches', {
     method: 'POST',
@@ -4736,13 +4773,14 @@ async function updateFulfillmentBatch(payload) {
   for (const batch of result.changedBatches || []) {
     byId.set(batch.fulfillmentBatchId, batch);
   }
-  ADMIN_STATE.fulfillmentBatches = [...byId.values()];
-  const printableCount = ADMIN_STATE.fulfillmentBatches.filter(
-    (batch) => !batch.mergedIntoBatchId && batch.items.length > 0
-  ).length;
-  const planillasBadge = document.querySelector('[data-admin-tab="buyer-sheets"] span');
-  if (planillasBadge) planillasBadge.textContent = String(printableCount);
+  ADMIN_STATE.fulfillmentRequest = null;
+  ADMIN_STATE.fulfillmentError = false;
+  setAdminFulfillmentBatches([...byId.values()]);
   renderBuyerSheetsTab();
+  if (result.committed && payload.action === 'DELIVER') {
+    // Fetch after the commit, even if an older order read is still in flight.
+    await refreshAdminOrders({ afterDelivery: true });
+  }
   return result;
 }
 
@@ -5015,6 +5053,7 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
                 </div>
 
                 <div>
+                  ${adminIsOwnerRetention(order) ? '<strong>Retención personal — sin dinero ni entrega</strong>' : `
                   <span>
                     Total del pedido:
                     <strong>${adminMoney(order.totals?.totalPYG)}</strong>
@@ -5033,8 +5072,11 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
                   <span>
                     ${order.status === 'AWAITING_INITIAL_PAYMENT' && order.holdExpiresAt
                       ? `Esperando transferencia - reservado hasta ${adminEscape(adminOrderDeadline(order.holdExpiresAt))}`
-                      : adminIsOwnerRetention(order) ? 'Retención personal — sin dinero ni entrega' : adminStatus(order.status)}
+                      : adminStatus(order.status)}
                   </span>
+                  ${order.fullyDelivered === true ? '<strong>Entrega completa</strong>'
+                    : order.deliveredProductIds?.length ? '<strong>Entrega parcial</strong>' : ''}
+                  `}
                 </div>
 
                 <button
@@ -5112,7 +5154,7 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
 
       <div class="admin-order-tools-v2">
         <label class="admin-search-v2">
-          <span>Buscar pedido o cliente</span>
+          <span>Buscar en todos los pedidos</span>
           <input
             type="search"
             value="${adminEscapeAttribute(ADMIN_STATE.orderSearch)}"
@@ -5123,7 +5165,7 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
 
         <div class="admin-order-filters-v2" aria-label="Filtrar pedidos por estado">
           ${[
-            ['ACTIVE', 'Activos'],
+            ['ACTIVE', 'Activos (retiro pendiente)'],
             ['WAITING', 'Esperando pago'],
             ['RECEIPT', 'Comprobante recibido'],
             ['PAID', 'Pagados'],
@@ -5162,6 +5204,7 @@ function renderOrdersTab({ preserveDetails = false } = {}) {
   if (openDetail) {
     const orderId = CSS.escape(openDetail.getAttribute('data-admin-detail'));
     target.querySelector(`[data-admin-detail="${orderId}"]`)?.replaceWith(openDetail);
+    renderAdminItemDelivery(openDetail, openDetail.getAttribute('data-admin-detail'));
     const button = target.querySelector(`[data-admin-open="${orderId}"]`);
     if (button) {
       button.setAttribute('aria-expanded', 'true');
@@ -5379,32 +5422,22 @@ function adminOrderSearchText(order) {
 function adminOrderMatchesFilter(order, filter) {
   if(adminIsOwnerRetention(order))return filter==='ALL';
   const status = order.status;
+  const cancelled = status === 'CANCELLED';
+  const awaitingReceipt = !cancelled && (order.hasPendingPayment || [
+    'RECEIPT_RECEIVED', 'FINAL_RECEIPT_RECEIVED', 'VERIFYING_PAYMENT',
+  ].includes(status));
+  const awaitingPayment = !cancelled && !awaitingReceipt && (order.remainingBalancePYG == null
+    ? ['AWAITING_INITIAL_PAYMENT', 'DEPOSIT_CONFIRMED', 'BALANCE_DUE'].includes(status)
+    : order.remainingBalancePYG > 0);
 
   const groups = {
-    ACTIVE: status !== 'CANCELLED' && !(
-      order.fullyDelivered === true && order.remainingBalancePYG === 0 && !order.hasPendingPayment && [
-        'PAYMENT_CONFIRMED', 'DEPOSIT_CONFIRMED', 'PAID_IN_FULL',
-        'READY_TO_SCHEDULE', 'PICKUP_SCHEDULED', 'PICKED_UP',
-      ].includes(status)
-    ),
-    WAITING: [
-      'AWAITING_INITIAL_PAYMENT',
-      'DEPOSIT_CONFIRMED',
-      'BALANCE_DUE',
+    ACTIVE: !cancelled && order.fullyDelivered !== true,
+    WAITING: awaitingPayment,
+    RECEIPT: awaitingReceipt,
+    PAID: !awaitingPayment && !awaitingReceipt && [
+      'PAYMENT_CONFIRMED', 'PAID_IN_FULL', 'READY_TO_SCHEDULE', 'PICKUP_SCHEDULED', 'PICKED_UP',
     ].includes(status),
-    RECEIPT: [
-      'RECEIPT_RECEIVED',
-      'FINAL_RECEIPT_RECEIVED',
-      'VERIFYING_PAYMENT',
-    ].includes(status),
-    PAID: [
-      'PAYMENT_CONFIRMED',
-      'PAID_IN_FULL',
-      'READY_TO_SCHEDULE',
-      'PICKUP_SCHEDULED',
-      'PICKED_UP',
-    ].includes(status),
-    CANCELLED: status === 'CANCELLED',
+    CANCELLED: cancelled,
     ALL: true,
   };
 
@@ -5517,6 +5550,18 @@ async function openAdminOrder(
 }
 
 
+function renderAdminItemDelivery(target, orderId) {
+  const order = ADMIN_STATE.orders.find(candidate => candidate.id === orderId);
+  if (!Array.isArray(order?.deliveredProductIds)) return;
+  const delivered = new Set(order.deliveredProductIds);
+  target.querySelectorAll('[data-admin-item-delivery]').forEach(label => {
+    const productId = label.getAttribute('data-admin-item-delivery');
+    label.textContent = delivered.has(productId) ? 'Entregado en Planillas' : 'Sin entrega confirmada';
+    label.hidden = false;
+  });
+}
+
+
 function renderAdminOrderDetail(
   order,
   target
@@ -5552,6 +5597,7 @@ function renderAdminOrderDetail(
         return `<li class="admin-order-item ${delayed ? 'is-delayed' : 'is-immediate'}">
           <strong>${adminEscape(adminFormatItem(item.itemNumber))} · ${adminEscape(item.title)}</strong><br>
           <span>Cantidad: ${item.quantity}</span>
+          <strong data-admin-item-delivery="${adminEscapeAttribute(typeof item.productId === 'string' ? item.productId.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') : '')}" hidden></strong>
           ${delayed ? `<span> · Seña ${Number(item.depositPercent || 0)}%</span>` : ''}
           ${delayed && pickupWindow ? `<span> · Retiro: ${adminEscape(pickupWindow)}</span>` : ''}
         </li>`;
@@ -5974,6 +6020,7 @@ function renderAdminOrderDetail(
     </section>
   `;
 
+  renderAdminItemDelivery(target, order.id);
   setupAdminPickup(order);
   target.querySelector('[data-copy-private-order-link]')?.addEventListener('click', event =>
     copyAdminPrivateOrderLink(order.id, event.currentTarget, target.querySelector('[data-private-order-link-status]')));
@@ -5991,6 +6038,8 @@ function renderAdminOrderDetail(
         adminFetch(`/api/admin/order?id=${encodeURIComponent(order.id)}`),
         fetchFulfillmentBatches(),
       ]);
+      ADMIN_STATE.fulfillmentRequest = null;
+      ADMIN_STATE.fulfillmentError = false;
       ADMIN_STATE.fulfillmentBatches = fulfillmentBatches;
       const printableCount = fulfillmentBatches.filter(
         batch => !batch.mergedIntoBatchId && batch.items.length > 0
